@@ -97,11 +97,13 @@ final class InkCanvasView: NSView {
         let path: CGPath
         let bounds: CGRect
         let color: InkColor
+        let width: CGFloat
         var releasedAt: TimeInterval?
         var opacity: Double = 1
     }
     private var activeLaser: InkPathBuilder?
     private var activeLaserColor: InkColor = .black
+    private var activeLaserWidth: CGFloat = 1.5
     private var activeLaserBounds = CGRect.null
     private var laserTraces: [LaserTrace] = []
     private var laserTimer: Timer?
@@ -431,9 +433,10 @@ final class InkCanvasView: NSView {
             for index in laserTraces.indices {
                 laserTraces[index].opacity = 1
                 laserTraces[index].releasedAt = nil
-                setNeedsDisplay(laserTraces[index].bounds.insetBy(dx: -laserPadding, dy: -laserPadding))
+                setNeedsDisplay(laserDirtyRect(laserTraces[index].bounds, width: laserTraces[index].width))
             }
             activeLaserColor = state.color
+            activeLaserWidth = state.width
             activeLaser = InkPathBuilder()
             activeLaserBounds = .null
             appendLaser(event)
@@ -793,7 +796,11 @@ final class InkCanvasView: NSView {
         super.flagsChanged(with: event)
     }
 
-    private var laserPadding: CGFloat { 12 / (enclosingScrollView?.magnification ?? 1) }
+    private func laserDirtyRect(_ bounds: CGRect, width: CGFloat) -> CGRect {
+        let scale = enclosingScrollView?.magnification ?? 1
+        let padding = width * 5 / 3 + 12 / scale
+        return bounds.insetBy(dx: -padding, dy: -padding)
+    }
     private func appendLaser(_ event: NSEvent) {
         guard let activeLaser else { return }
         let point = convert(event.locationInWindow, from: nil)
@@ -805,7 +812,7 @@ final class InkCanvasView: NSView {
                              width: max(previous.x, last.x, point.x)-min(previous.x, last.x, point.x),
                              height: max(previous.y, last.y, point.y)-min(previous.y, last.y, point.y))
         activeLaserBounds = activeLaserBounds.union(CGRect(origin: point, size: .zero))
-        setNeedsDisplay(segment.insetBy(dx: -laserPadding, dy: -laserPadding))
+        setNeedsDisplay(laserDirtyRect(segment, width: activeLaserWidth))
     }
     private func finishLaser(releasedAt: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard let activeLaser else { return }
@@ -814,9 +821,9 @@ final class InkCanvasView: NSView {
             laserTraces[index].releasedAt = releasedAt
         }
         laserTraces.append(LaserTrace(path: activeLaser.path.copy()!, bounds: activeLaserBounds,
-                                      color: activeLaserColor, releasedAt: releasedAt))
+                                      color: activeLaserColor, width: activeLaserWidth, releasedAt: releasedAt))
         self.activeLaser = nil
-        setNeedsDisplay(activeLaserBounds.insetBy(dx: -laserPadding, dy: -laserPadding))
+        setNeedsDisplay(laserDirtyRect(activeLaserBounds, width: activeLaserWidth))
         startLaserTimer()
     }
     private func startLaserTimer() {
@@ -837,12 +844,12 @@ final class InkCanvasView: NSView {
             finishLaser(releasedAt: now)
         }
         for trace in laserTraces {
-            setNeedsDisplay(trace.bounds.insetBy(dx: -laserPadding, dy: -laserPadding))
+            setNeedsDisplay(laserDirtyRect(trace.bounds, width: trace.width))
         }
         laserTraces.removeAll { $0.opacity * LaserTiming.opacity(releasedAt: $0.releasedAt, now: now) <= 0 }
         if laserTraces.isEmpty && activeLaser == nil { laserTimer?.invalidate(); laserTimer = nil }
     }
-    private func drawLaser(_ path: CGPath, tail: CGPoint?, color: InkColor, opacity: Double, context: CGContext) {
+    private func drawLaser(_ path: CGPath, tail: CGPoint?, color: InkColor, width: CGFloat, opacity: Double, context: CGContext) {
         guard opacity > 0 else { return }
         let scale = enclosingScrollView?.magnification ?? 1
         let ink = color.cgColor
@@ -855,13 +862,13 @@ final class InkCanvasView: NSView {
 
         func paint(width: CGFloat, color: CGColor) {
             if isDot {
-                let radius = width / (2 * scale)
+                let radius = width / 2
                 context.setFillColor(color)
                 context.fillEllipse(in: CGRect(x: point.x - radius, y: point.y - radius,
                                                width: radius * 2, height: radius * 2))
             } else {
                 context.setStrokeColor(color)
-                context.setLineWidth(width / scale)
+                context.setLineWidth(width)
                 context.addPath(path)
                 if let tail { context.addLine(to: tail) }
                 context.strokePath()
@@ -876,9 +883,9 @@ final class InkCanvasView: NSView {
         context.setLineJoin(.round)
         context.saveGState()
         context.setShadow(offset: .zero, blur: 4 / scale, color: ink.copy(alpha: color.alpha * 0.45))
-        paint(width: isDot ? 5 : 3.5, color: ink)
+        paint(width: width * (isDot ? 5 : 3.5) / 1.5, color: ink)
         context.restoreGState()
-        paint(width: isDot ? 2.2 : 1.2, color: core)
+        paint(width: width * (isDot ? 2.2 : 1.2) / 1.5, color: core)
         context.endTransparencyLayer()
         context.restoreGState()
     }
@@ -1223,9 +1230,9 @@ final class InkCanvasView: NSView {
         }
         let now = ProcessInfo.processInfo.systemUptime
         for trace in laserTraces {
-            drawLaser(trace.path, tail: nil, color: trace.color, opacity: trace.opacity * LaserTiming.opacity(releasedAt: trace.releasedAt, now: now), context: context)
+            drawLaser(trace.path, tail: nil, color: trace.color, width: trace.width, opacity: trace.opacity * LaserTiming.opacity(releasedAt: trace.releasedAt, now: now), context: context)
         }
-        if let activeLaser { drawLaser(activeLaser.path, tail: activeLaser.lastPoint, color: activeLaserColor, opacity: 1, context: context) }
+        if let activeLaser { drawLaser(activeLaser.path, tail: activeLaser.lastPoint, color: activeLaserColor, width: activeLaserWidth, opacity: 1, context: context) }
     }
     /// Page guides do not alter ink coordinates and are excluded from PNG exports.
     private func drawPageBoundaries(in dirtyRect: CGRect, context: CGContext) {
