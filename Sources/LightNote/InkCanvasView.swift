@@ -44,6 +44,12 @@ final class InkScrollView: NSScrollView {
         super.layout()
         ensureCanvasCoverage()
     }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // AppKit can route the first click before a pending layout pass.
+        // Repair coverage before hit testing so that click reaches the canvas.
+        ensureCanvasCoverage()
+        return super.hitTest(point)
+    }
     override var magnification: CGFloat {
         didSet {
             ensureCanvasCoverage()
@@ -66,12 +72,16 @@ final class InkScrollView: NSScrollView {
         let zoom = max(0.01, scale ?? magnification)
         let size = contentView.frame.size
         let visible = contentView.bounds
-        canvas.expandWorkspace(to: NSSize(
-            width: max(size.width / zoom, visible.maxX),
-            height: max(size.height / zoom, visible.maxY)))
+        let width = max(size.width / zoom, visible.maxX)
+        let height = max(size.height / zoom, visible.maxY)
+        if width > canvas.frame.width || height > canvas.frame.height {
+            canvas.expandWorkspace(to: NSSize(width:width,height:height))
+        }
+
     }
     override func reflectScrolledClipView(_ clipView: NSClipView) {
         super.reflectScrolledClipView(clipView)
+        ensureCanvasCoverage()
         (documentView as? InkCanvasView)?.updateVisiblePage()
     }
     override func magnify(with event: NSEvent) {
@@ -1095,6 +1105,7 @@ final class InkCanvasView: NSView {
     override func keyDown(with event: NSEvent) {
         // Handle only canvas input, so text editors retain normal bracket typing.
         if event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+            updateCommandSelection(false)
             if state.tool == .selection, event.keyCode == 51 || event.keyCode == 117 {
                 guard !selectedIDs.isEmpty else { return }
                 finishStroke(reason: "selection-delete")

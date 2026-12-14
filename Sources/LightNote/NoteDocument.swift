@@ -610,8 +610,8 @@ final class NoteEditorWindow: NSWindow {
            let canvas = canvas(in: contentView) {
             let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
 
-            if event.type == .keyDown, firstResponder !== canvas, modifiers.isEmpty, (AppPreferences.shared.shortcutAction(for:event) != nil || [51,53,117].contains(event.keyCode)) {
-                makeFirstResponder(canvas)
+            if event.type == .keyDown, modifiers.isEmpty, (AppPreferences.shared.shortcutAction(for:event) != nil || [51,53,117].contains(event.keyCode)) {
+                if firstResponder !== canvas { makeFirstResponder(canvas) }
                 canvas.keyDown(with: event)
                 return
             }

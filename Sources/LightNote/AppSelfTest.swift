@@ -250,9 +250,14 @@ enum AppSelfTest {
         doc.state.selectTool(.pen)
         window.setContentSize(NSSize(width: 1440, height: 960))
         window.layoutIfNeeded()
-        scroll.ensureCanvasCoverage()
         try expect(canvas.bounds.width >= scroll.contentView.bounds.width &&
                    canvas.bounds.height >= scroll.contentView.bounds.height, "Window resize exposes nonwritable area")
+        // Simulate a clip view that receives input before layout repairs its document extent.
+        let clip = scroll.contentView
+        let target = CGPoint(x:clip.bounds.maxX-20,y:clip.bounds.midY)
+        canvas.setFrameSize(CGSize(width:clip.bounds.width/2,height:canvas.frame.height))
+        let hitPoint = clip.convert(target,to:scroll.superview)
+        try expect(scroll.hitTest(hitPoint) === canvas,"First hit did not recover an undersized canvas")
         let expandedSize = canvas.frame.size
         begin(); doc.setPaperStyle(.blank); end()
         begin(); doc.setPaperStyle(.grid); end()
