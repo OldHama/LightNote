@@ -808,7 +808,7 @@ final class InkCanvasView: NSView {
 
     private func laserDirtyRect(_ bounds: CGRect, width: CGFloat) -> CGRect {
         let scale = enclosingScrollView?.magnification ?? 1
-        let padding = width * 5 / 3 + 12 / scale
+        let padding = width * 5 / 3 + 24 / scale
         return bounds.insetBy(dx: -padding, dy: -padding)
     }
     private func appendLaser(_ event: NSEvent) {
@@ -859,43 +859,59 @@ final class InkCanvasView: NSView {
         laserTraces.removeAll { $0.opacity * LaserTiming.opacity(releasedAt: $0.releasedAt, now: now) <= 0 }
         if laserTraces.isEmpty && activeLaser == nil { laserTimer?.invalidate(); laserTimer = nil }
     }
-    private func drawLaser(_ path: CGPath, tail: CGPoint?, color: InkColor, width: CGFloat, opacity: Double, context: CGContext) {
+    private func drawLaser(in context: CGContext, dirtyRect: CGRect) {
+        // All visible traces share the newest release time and fade as one layer.
+        let opacity = activeLaser != nil ? 1 : laserTraces.last.map {
+            $0.opacity * LaserTiming.opacity(releasedAt:$0.releasedAt,now:ProcessInfo.processInfo.systemUptime)
+        } ?? 0
         guard opacity > 0 else { return }
+        var paths = laserTraces.filter { laserDirtyRect($0.bounds,width:$0.width).intersects(dirtyRect) }
+            .map { (path:$0.path,tail:nil as CGPoint?,color:$0.color,width:$0.width) }
+        if let activeLaser, laserDirtyRect(activeLaserBounds,width:activeLaserWidth).intersects(dirtyRect) {
+            paths.append((activeLaser.path,activeLaser.lastPoint,activeLaserColor,activeLaserWidth))
+        }
+        guard !paths.isEmpty else { return }
         let scale = enclosingScrollView?.magnification ?? 1
-        let ink = color.cgColor
-        let core = CGColor(srgbRed: color.red * 0.25 + 0.75,
-                           green: color.green * 0.25 + 0.75,
-                           blue: color.blue * 0.25 + 0.75,
-                           alpha: color.alpha)
-        let point = path.currentPoint
-        let isDot = path.boundingBoxOfPath.size == .zero && (tail == nil || tail == point)
 
-        func paint(width: CGFloat, color: CGColor) {
-            if isDot {
-                let radius = width / 2
+        func paint(_ path: CGPath, tail: CGPoint?, width: CGFloat, color: CGColor) {
+            let point = path.currentPoint
+            if path.boundingBoxOfPath.size == .zero && (tail == nil || tail == point) {
+                let radius = width * 5 / 7
                 context.setFillColor(color)
-                context.fillEllipse(in: CGRect(x: point.x - radius, y: point.y - radius,
-                                               width: radius * 2, height: radius * 2))
+                context.fillEllipse(in:CGRect(x:point.x-radius,y:point.y-radius,width:radius*2,height:radius*2))
             } else {
                 context.setStrokeColor(color)
                 context.setLineWidth(width)
                 context.addPath(path)
-                if let tail { context.addLine(to: tail) }
+                if let tail { context.addLine(to:tail) }
                 context.strokePath()
             }
         }
 
         context.saveGState()
         context.setAlpha(opacity)
-        // Fade the glow, outline and core together as a single trace.
-        context.beginTransparencyLayer(auxiliaryInfo: nil)
+        context.beginTransparencyLayer(auxiliaryInfo:nil)
         context.setLineCap(.round)
         context.setLineJoin(.round)
+        // Paint each layer across every path so no newer outline cuts across an older core.
         context.saveGState()
-        context.setShadow(offset: .zero, blur: 4 / scale, color: ink.copy(alpha: color.alpha * 0.45))
-        paint(width: width * (isDot ? 5 : 3.5) / 1.5, color: ink)
+        for trace in paths {
+            let color = trace.color
+            let glow = CGColor(srgbRed:0.25 + color.red * 0.75,green:0.25 + color.green * 0.75,
+                               blue:0.25 + color.blue * 0.75,alpha:color.alpha)
+            context.setShadow(offset:.zero,blur:8/scale,color:glow.copy(alpha:color.alpha * 0.9))
+            paint(trace.path,tail:trace.tail,width:trace.width * 7/3,color:glow)
+        }
         context.restoreGState()
-        paint(width: width * (isDot ? 2.2 : 1.2) / 1.5, color: core)
+        for trace in paths {
+            paint(trace.path,tail:trace.tail,width:trace.width * 7/3,color:trace.color.cgColor)
+        }
+        for trace in paths {
+            let color = trace.color
+            let core = CGColor(srgbRed:0.9 + color.red * 0.1,green:0.9 + color.green * 0.1,
+                               blue:0.9 + color.blue * 0.1,alpha:color.alpha)
+            paint(trace.path,tail:trace.tail,width:trace.width,color:core)
+        }
         context.endTransparencyLayer()
         context.restoreGState()
     }
@@ -1239,11 +1255,7 @@ final class InkCanvasView: NSView {
             }
             context.restoreGState()
         }
-        let now = ProcessInfo.processInfo.systemUptime
-        for trace in laserTraces {
-            drawLaser(trace.path, tail: nil, color: trace.color, width: trace.width, opacity: trace.opacity * LaserTiming.opacity(releasedAt: trace.releasedAt, now: now), context: context)
-        }
-        if let activeLaser { drawLaser(activeLaser.path, tail: activeLaser.lastPoint, color: activeLaserColor, width: activeLaserWidth, opacity: 1, context: context) }
+        drawLaser(in:context,dirtyRect:dirtyRect)
     }
     /// Page guides do not alter ink coordinates and are excluded from PNG exports.
     private func drawPageBoundaries(in dirtyRect: CGRect, context: CGContext) {
