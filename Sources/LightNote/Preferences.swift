@@ -4,7 +4,8 @@ import ImageIO
 
 @MainActor
 final class AppPreferences: ObservableObject {
-    static let shared = AppPreferences(defaults: CommandLine.arguments.contains("--self-test")
+    var notePaper: NotePaper { NotePaper(paper: paperColor, grid: gridColor, spacing: gridSpacing) }
+    static let shared = AppPreferences(defaults: LightNoteMain.usesTestEnvironment
         ? UserDefaults(suiteName: "com.lightnote.test." + UUID().uuidString)! : .standard)
     static let changed = Notification.Name("LightNotePreferencesChanged")
     static let defaultsKey = "LightNoteDrawingPreferences"

@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 import SwiftUI
 import OSLog
 import os
@@ -52,7 +53,7 @@ enum InkTool {
         switch self {
         case .pen: "일정한 굵기"
         case .eraser: "닿은 획 전체 삭제"
-        case .selection: "영역 선택 후 안쪽을 드래그하여 이동"
+        case .selection: "드래그로 이동 · ⌥ 자유 이동"
         case .arrow: "드래그한 방향으로 화살표 그리기"
         case .freeArrow: "펜처럼 그리고 끝에 화살촉 붙이기"
         case .ellipse, .rectangle: "드래그하여 그리기 · ⌘ 정원 / 정사각형"
@@ -86,11 +87,11 @@ private final class NoteStorage: @unchecked Sendable {
 final class NoteState: NSObject, ObservableObject {
     static let eraserRadius: CGFloat = 6
     var refreshCursor: (() -> Void)?
-    var invalidateStrokeCache: ((Set<UUID>) -> Void)?
     @Published var recoveryMessage: String?
     @Published var hasSelection = false
     @Published var workspacePageCount = 1
     @Published var visiblePage = 1
+    @Published var exportingPDF = false
     var stickerSelection: (() throws -> ObjectSticker?)?
     var insertSticker: ((Data) -> Bool)?
     @Published var showStickers = false
@@ -131,7 +132,7 @@ final class NoteState: NSObject, ObservableObject {
     }
     nonisolated func savingSnapshot() -> NoteFile { storage.snapshot() }
     var finishInput: (() -> Void)?
-    var invalidate: ((CGRect?) -> Void)?
+    var invalidate: ((CGRect?, RecoveryDelta?) -> Void)?
     weak var document: NoteDocument?
     var refreshAppearance: (() -> Void)?
     override init() {
@@ -200,7 +201,7 @@ final class NoteDocument: NSDocument {
     override class func canConcurrentlyReadDocuments(ofType typeName: String) -> Bool { false }
 
     override func makeWindowControllers() {
-        if !CommandLine.arguments.contains("--self-test"), fileURL == nil {
+        if !LightNoteMain.usesTestEnvironment, fileURL == nil {
             do { try persistNow() } catch { NSApp.presentError(error) }
         }
         do { try ensureJournal() } catch { reportRecoveryError(error) }
@@ -213,15 +214,36 @@ final class NoteDocument: NSDocument {
             name: NSWindow.didBecomeKeyNotification, object: window)
         window.minSize = NSSize(width: 740, height: 480)
         window.contentView = NSHostingView(rootView: root)
-        window.setFrameAutosaveName("LightNoteEditor")
+        if !LightNoteMain.usesTestEnvironment { window.setFrameAutosaveName("LightNoteEditor") }
         window.center()
         addWindowController(NoteWindowController(window: window))
     }
 
     @objc private func rememberLastDocument() {
-        guard !CommandLine.arguments.contains("--self-test"), let fileURL else { return }
+        guard !LightNoteMain.usesTestEnvironment, let fileURL else { return }
         guard windowControllers.contains(where: { $0.window?.isKeyWindow == true }) else { return }
         UserDefaults.standard.set(fileURL.path, forKey: LightNoteDocumentController.lastDocumentKey)
+    }
+
+    func presentPDFExport() {
+        guard !state.exportingPDF else { return }
+        state.finishInput?()
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.title = "PDF로 내보내기"
+        panel.prompt = "내보내기"
+        panel.nameFieldStringValue = NoteWindowController.readableTitle(for: fileURL) + " - 필기.pdf"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        state.exportingPDF = true
+        let snapshot = state.note
+        let paper = AppPreferences.shared.notePaper
+        PDFJobs.run { [self] in
+            defer { state.exportingPDF = false }
+            try await Task.detached(priority: .userInitiated) {
+                try snapshot.exportPDF(to: url, style: paper)
+            }.value
+        }
     }
 
     private func destinationForSaving(directory: URL? = nil) throws -> URL {
@@ -277,7 +299,8 @@ final class NoteDocument: NSDocument {
         default: super.updateChangeCount(change)
         }
     }
-    private func contentDidChange(_ delta: RecoveryDelta) {
+    private func contentDidChange(_ delta: RecoveryDelta, dirty: CGRect?) {
+        state.invalidate?(dirty, delta)
         do { try ensureJournal(); try journal?.append(delta) }
         catch { reportRecoveryError(error) }
         if undoManager?.isUndoing == true { super.updateChangeCount(.changeUndone) }
@@ -291,8 +314,7 @@ final class NoteDocument: NSDocument {
         state.note.paperStyle = style
         undoManager?.registerUndo(withTarget: self) { target in target.setPaperStyle(previous) }
         undoManager?.setActionName("용지 변경")
-        state.invalidate?(nil)
-        contentDidChange(RecoveryDelta(paper: style))
+        contentDidChange(RecoveryDelta(paper: style), dirty: nil)
         state.refresh()
     }
 
@@ -306,8 +328,7 @@ final class NoteDocument: NSDocument {
         undoManager?.registerUndo(withTarget: self) { target in target.restoreStrokes(removed, actionName: actionName) }
         undoManager?.setActionName(actionName)
         let dirty = removed.reduce(CGRect.null) { $0.union($1.1.bounds) }
-        state.invalidate?(dirty)
-        contentDidChange(RecoveryDelta(removed: removed.map { $0.1.id }))
+        contentDidChange(RecoveryDelta(removed: removed.map { $0.1.id }), dirty: dirty)
         state.refresh()
     }
     private func restoreStrokes(_ removed: [(Int, InkStroke)], actionName: String) {
@@ -316,8 +337,7 @@ final class NoteDocument: NSDocument {
         undoManager?.registerUndo(withTarget: self) { target in target.eraseStrokes(ids: ids, actionName: actionName) }
         undoManager?.setActionName(actionName)
         let dirty = removed.reduce(CGRect.null) { $0.union($1.1.bounds) }
-        state.invalidate?(dirty)
-        contentDidChange(RecoveryDelta(puts: removed.map { .init(index: $0.0, stroke: $0.1) }))
+        contentDidChange(RecoveryDelta(puts: removed.map { .init(index: $0.0, stroke: $0.1) }), dirty: dirty)
         state.refresh()
     }
 
@@ -333,19 +353,14 @@ final class NoteDocument: NSDocument {
             return copy
         }
         // Keep edited coordinates inside the supported on-disk range.
-        guard moved.allSatisfy({ $0.samples.allSatisfy { abs($0.x) <= 100000 && abs($0.y) <= 100000 } }) else { return }
+        guard moved.allSatisfy({ $0.samples.allSatisfy { abs($0.x) <= 100000 && (-100000...NoteFile.maximumY).contains($0.y) } }) else { return }
         replaceStrokes(moved)
     }
     func transformStrokes(ids: Set<UUID>, using transform: CGAffineTransform) {
-        let changed = state.note.strokes.filter { ids.contains($0.id) && !$0.isLocked }.map { stroke in
-            var copy = stroke
-            for i in copy.samples.indices {
-                let point = copy.samples[i].point.applying(transform)
-                copy.samples[i].x = point.x; copy.samples[i].y = point.y
-            }
-            return copy
-        }
-        guard changed.allSatisfy({ $0.samples.allSatisfy { $0.x.isFinite && $0.y.isFinite && abs($0.x) <= 100000 && abs($0.y) <= 100000 } }) else { return }
+        guard !transform.isIdentity else { return }
+        let changed = state.note.strokes.filter { ids.contains($0.id) && !$0.isLocked }
+            .map { $0.transformed(using: transform, resizing: true) }
+        guard !changed.isEmpty, (try? NoteFile(strokes: changed).validate()) != nil else { return }
         replaceStrokes(changed, actionName: "선택 크기 변경")
     }
     func rotateStrokes(ids: Set<UUID>, clockwise: Bool) {
@@ -369,15 +384,7 @@ final class NoteDocument: NSDocument {
     func rotateStrokes(ids: Set<UUID>, using transform: CGAffineTransform) {
         let selected = state.note.strokes.filter { ids.contains($0.id) }
         guard !transform.isIdentity, !selected.isEmpty, selected.allSatisfy({ !$0.isLocked }) else { return }
-        let rotated = selected.map { stroke in
-            var copy = stroke.imageWithExplicitCorners()
-            for index in copy.samples.indices {
-                let point = copy.samples[index].point.applying(transform)
-                copy.samples[index].x = point.x
-                copy.samples[index].y = point.y
-            }
-            return copy
-        }
+        let rotated = selected.map { $0.imageWithExplicitCorners().transformed(using: transform, resizing: false) }
         guard (try? NoteFile(strokes: rotated).validate()) != nil else { return }
         replaceStrokes(rotated, actionName: "객체 회전")
     }
@@ -404,9 +411,7 @@ final class NoteDocument: NSDocument {
         guard !previous.isEmpty else { return }
         undoManager?.registerUndo(withTarget: self) { target in target.replaceStrokes(previous, actionName: actionName) }
         undoManager?.setActionName(actionName)
-        state.invalidateStrokeCache?(Set(previous.map(\.id)))
-        state.invalidate?(dirty)
-        contentDidChange(RecoveryDelta(puts: puts))
+        contentDidChange(RecoveryDelta(puts: puts), dirty: dirty)
         state.refresh()
     }
 
@@ -418,8 +423,8 @@ final class NoteDocument: NSDocument {
         state.note.strokes.append(contentsOf: strokes)
         undoManager?.registerUndo(withTarget: self) { target in target.eraseStrokes(ids: ids, actionName: actionName) }
         undoManager?.setActionName(actionName)
-        state.invalidate?(strokes.reduce(CGRect.null) { $0.union($1.bounds) })
-        contentDidChange(RecoveryDelta(puts: strokes.enumerated().map { .init(index: firstIndex+$0.offset, stroke: $0.element) }))
+        let puts = strokes.enumerated().map { RecoveryDelta.Put(index: firstIndex + $0.offset, stroke: $0.element) }
+        contentDidChange(RecoveryDelta(puts: puts), dirty: strokes.reduce(CGRect.null) { $0.union($1.bounds) })
         state.refresh()
     }
 
@@ -428,8 +433,7 @@ final class NoteDocument: NSDocument {
         state.note.strokes.append(stroke)
         undoManager?.registerUndo(withTarget: self) { target in target.remove(at: index) }
         undoManager?.setActionName("필기")
-        state.invalidate?(stroke.bounds)
-        contentDidChange(RecoveryDelta(puts: [.init(index: index, stroke: stroke)]))
+        contentDidChange(RecoveryDelta(puts: [.init(index: index, stroke: stroke)]), dirty: stroke.bounds)
         state.refresh()
     }
     private func remove(at index: Int) {
@@ -437,16 +441,14 @@ final class NoteDocument: NSDocument {
         let stroke = state.note.strokes.remove(at: index)
         undoManager?.registerUndo(withTarget: self) { target in target.insert(stroke, at: index) }
         undoManager?.setActionName("필기")
-        state.invalidate?(stroke.bounds)
-        contentDidChange(RecoveryDelta(removed: [stroke.id]))
+        contentDidChange(RecoveryDelta(removed: [stroke.id]), dirty: stroke.bounds)
         state.refresh()
     }
     private func insert(_ stroke: InkStroke, at index: Int) {
         state.note.strokes.insert(stroke, at: index)
         undoManager?.registerUndo(withTarget: self) { target in target.remove(at: index) }
         undoManager?.setActionName("필기")
-        state.invalidate?(stroke.bounds)
-        contentDidChange(RecoveryDelta(puts: [.init(index: index, stroke: stroke)]))
+        contentDidChange(RecoveryDelta(puts: [.init(index: index, stroke: stroke)]), dirty: stroke.bounds)
         state.refresh()
     }
     @objc func undoInk(_ sender: Any?) {
@@ -559,7 +561,7 @@ final class NoteDocument: NSDocument {
             diskStamp.withLock { $0 = nil }
             state.note = decoded
             undoManager?.removeAllActions()
-            state.invalidate?(nil)
+            state.invalidate?(nil, nil)
             state.refresh()
         }
     }
@@ -591,37 +593,123 @@ final class NoteWindowController: NSWindowController {
     }
 }
 
+/// A nonactivating panel in another app can keep keyboard focus while LightNote
+/// remains frontmost. For a pen contact without a system click, AppKit may leave
+/// the main document without a key window even after makeKeyAndOrderFront.
+@MainActor
+private final class DrawingKeyPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    init(editor: NoteEditorWindow) {
+        super.init(contentRect: NSRect(x: editor.frame.midX, y: editor.frame.midY, width: 1, height: 1),
+                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        isExcludedFromWindowsMenu = true
+        ignoresMouseEvents = true
+        hasShadow = false
+        isOpaque = false
+        backgroundColor = .clear
+        animationBehavior = .none
+        editor.addChildWindow(self, ordered: .above)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if isKeyWindow, let editor = parent as? NoteEditorWindow,
+           editor.routeDrawingShortcut(event) { return }
+        super.sendEvent(event)
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        (parent as? NoteEditorWindow)?.endDrawingPanel()
+    }
+}
+
 /// SwiftUI controls and sheet dismissal can leave the hosting view as the responder.
 /// Route canvas shortcuts at the owning window, without intercepting text entry or menus.
 @MainActor
 final class NoteEditorWindow: NSWindow {
-    private func canvas(in view: NSView?) -> InkCanvasView? {
-        guard let view else { return nil }
-        if let canvas = view as? InkCanvasView { return canvas }
-        for child in view.subviews {
-            if let found = canvas(in: child) { return found }
+    weak var drawingCanvas: InkCanvasView?
+    private var drawingPanel: DrawingKeyPanel?
+    private var returningFromPanel = false
+
+    var hasDrawingFocus: Bool {
+        isKeyWindow || (isMainWindow && NSApp.isActive && drawingPanel?.isKeyWindow == true)
+    }
+
+    func recoverDrawingFocus() {
+        guard !isKeyWindow || returningFromPanel, NSApp.isActive, isMainWindow, drawingPanel == nil,
+              NSApp.keyWindow == nil || NSApp.keyWindow === self,
+              isVisible, !isMiniaturized, let drawingCanvas, firstResponder === drawingCanvas,
+              attachedSheet == nil, NSApp.modalWindow == nil,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() else { return }
+        returningFromPanel = false
+        let panel = DrawingKeyPanel(editor: self)
+        drawingPanel = panel
+        panel.makeKeyAndOrderFront(nil)
+        if !panel.isKeyWindow { endDrawingPanel() }
+    }
+
+    fileprivate func endDrawingPanel() {
+        guard let panel = drawingPanel else { return }
+        drawingPanel = nil
+        // AppKit can make the document locally key while dispatching the next
+        // pen-down, even if the chat panel still owns the system keyboard.
+        // Allow a fresh request only during this same input event.
+        returningFromPanel = NSApp.keyWindow === self && isMainWindow
+        DispatchQueue.main.async { [weak self] in self?.returningFromPanel = false }
+        removeChildWindow(panel)
+        panel.orderOut(nil)
+        drawingCanvas?.drawingPanelResigned()
+    }
+
+    override func resignMain() {
+        super.resignMain()
+        endDrawingPanel()
+    }
+
+    override func close() {
+        endDrawingPanel()
+        super.close()
+    }
+
+    private func shortcutTarget(for event: NSEvent) -> InkCanvasView? {
+        guard event.type == .keyDown || event.type == .flagsChanged,
+              event.window == nil || event.window === self || event.window === drawingPanel,
+              attachedSheet == nil, NSApp.modalWindow == nil,
+              !(firstResponder is NSText), !(firstResponder is NSTextField),
+              let canvas = drawingCanvas, canvas.window === self else { return nil }
+        // The system can already deliver a key to the window that received the
+        // first stroke while keyWindow is still nil. Only that pending handoff
+        // is eligible, and never while another window is accepting input.
+        if !hasDrawingFocus {
+            guard NSApp.keyWindow == nil, canvas.awaitingDrawingFocus, isVisible,
+                  !isMiniaturized, !canvas.isHiddenOrHasHiddenAncestor else { return nil }
         }
-        return nil
+        return canvas
     }
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown || event.type == .flagsChanged,
-           isKeyWindow, attachedSheet == nil, NSApp.modalWindow == nil,
-           !(firstResponder is NSText), !(firstResponder is NSTextField),
-           let canvas = canvas(in: contentView) {
+        if routeDrawingShortcut(event) { return }
+        super.sendEvent(event)
+    }
+
+    fileprivate func routeDrawingShortcut(_ event: NSEvent) -> Bool {
+        if let canvas = shortcutTarget(for: event) {
             let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
 
             if event.type == .keyDown, modifiers.isEmpty, (AppPreferences.shared.shortcutAction(for:event) != nil || [51,53,117].contains(event.keyCode)) {
                 if firstResponder !== canvas { makeFirstResponder(canvas) }
                 canvas.keyDown(with: event)
-                return
+                return true
             }
             if event.type == .flagsChanged {
                 // Deliver modifiers explicitly, including when the canvas is the responder.
                 // AppKit/hosting responder routing is not reliable for tablet-focused windows.
                 canvas.flagsChanged(with: event)
-                return
+                return true
             }
         }
-        super.sendEvent(event)
+        return false
     }
 }

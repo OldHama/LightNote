@@ -251,3 +251,61 @@
 - Transition views are non-hit-testing siblings of the control, with generation-checked completion and presentation-frame retargeting. A new click cancels the transition and synchronizes current model selection before native tracking. Native mouse tracking is not overwritten by incoming model updates; genuine release events are mapped to equal 44pt segment targets to preserve edge clicks. The wrapper occupies the 58pt toolbar row with a centered 44pt control.
 - Reduce Motion applies programmatic selections without animation. Initial/no-preset selections remain immediate. Native mouse drag/press effects, tooltip positioning and full targets remain in place.
 - Signed universal release on arm64: TOOLBAR_HIT_TEST_PASSED. New assertions check intermediate CALayer presentation positions at 70ms for tool and color transitions, rapid retargeting to the final tool/color, plus existing native tool/palette drags and 36 corner clicks. Live isolated preview received actual R and 4 keyboard input through the canvas/window path and showed rectangle/green selected afterward. The preview canvas is hidden to avoid covering the toolbar; no personal document or defaults were used. Motion timing was verified by intermediate positions, not exported as a movie.
+
+## 0.15.42 대용량 필기 렌더링
+
+동일한 Mac에서 Swift 최적화 빌드로 [렌더링 벤치마크](TESTING.md)를 실행했다. 합성 노트에는 5만 획이 있으며 첫 화면에는 500획이 보인다. 첫 화면은 캔버스 생성과 최초 그리기를 합쳐 한 번 측정했다. 나머지는 41회 측정한 중앙값이다.
+
+| 측정 구간 | 변경 전 | 0.15.42 설치본 |
+| --- | ---: | ---: |
+| 캔버스 생성과 첫 그리기 | 270.07 ms | 61.45 ms |
+| 화면 전체 760×640 pt | 53.79 ms | 37.80 ms |
+| 부분 영역 96×96 pt | 16.52 ms | 0.57 ms |
+
+첫 화면의 RGBA 해시는 1천 획 및 5만 획 노트에서 변경 전후 모두 일치했다. 측정에는 파일 디코딩, 디스플레이 출력과 물리 펜 입력 시간이 포함되지 않는다. 한 화면에 획이 밀집할수록 그리기 비용은 커진다.
+
+코어 테스트 35개, 설치본의 부분 영역 픽셀 검사와 앱 자체 검사, 백그라운드 저장 및 외부 변경 검사가 통과했다.
+
+## 0.15.44 모눈 자석 정렬
+
+코어 테스트 43개가 통과했다. 앱의 합성 마우스 이벤트로 Shift 직선, A 직선 화살표, 굵은 선의 선택 이동, ⌥를 누르고 뗄 때의 좌표 복원, 일반 필기와 무지의 동작을 검사했다. 캔버스 렌더링 결과에서 두 끝점의 십자 표시와 이동 중의 정렬선을 확인했다.
+
+별도 진단 빌드에서 모눈 간격을 30pt로 바꾼 뒤 스크롤한 위치에서 50%, 100%, 200%, 400% 배율을 검사했다. 화면에서 2pt 떨어진 입력은 모눈 교차점에 붙고 6pt 떨어진 입력은 자유롭게 유지됐다. 실제 Apple Pencil이나 Sidecar 입력은 이 검사에 포함되지 않는다.
+
+## 0.15.45 선택 객체의 크기와 획 굵기
+
+디버그와 릴리스 구성에서 각각 코어 테스트 47개가 통과했다. 앱의 합성 드래그 검사에서 사각형, 선, 점, 자유 화살표를 함께 2배로 확대했다. 드래그 중과 마우스를 놓은 뒤 모두 4pt 선이 8pt로, 지름 6pt인 점이 12pt로 표시됐다. 두 화면의 선택 테두리와 자물쇠 위치가 일치했고 저장·재열기, 실행 취소·다시 실행 후에도 각 객체의 굵기와 모양이 보존됐다. 네 변의 손잡이, 반대쪽 모서리로 축소, 이미지 데이터와 펜 설정 유지도 확인했다.
+
+## 0.16.0 PDF 문제집
+
+디버그와 릴리스 구성에서 코어 테스트 52개가 모두 통과했다. 120페이지 문제집 마지막 장에 추가한 필기의 복구, 원본 없이 다시 열기, 페이지 경계에 걸친 획, 이미지 방향과 추가 페이지, 내보내기 오류 시 기존 파일 보존을 확인했다. 설치본에서 캔버스, 보관함, 백그라운드 저장과 외부 변경 검사가 통과했다.
+
+한국어 코딩 문제 3장으로 만든 예시에서 회전된 두 번째 장과 잘라낸 세 번째 장을 포함해 원본과 출력 페이지의 방향과 크기를 대조했다. Poppler로 출력 세 장을 렌더링해 필기 위치를 확인하고 pypdf로 추출한 한국어와 코드가 공백을 제외하고 일치하는지 확인했다. 별도 암호가 필요한 PDF는 가져오기를 거절했다. 네이티브 검사는 합성 이벤트와 임시 파일을 사용했고 실제 파일 선택 대화상자 클릭과 Apple Pencil 입력은 포함하지 않았다.
+
+## 0.16.1 첫 획 직후 단축키
+
+수정 전에는 Chrome에서 돌아와 짧게 그린 직후 입력 대상이 캔버스에서 창으로 바뀌면 한글 자판 E를 눌러도 펜으로 남았다. 이때 이벤트가 편집 창에 도착했지만 앱과 창의 활성화가 끝나지 않았다. 필기를 시작해 활성화를 기다리는 창은 다른 키 창이 없을 때 이 첫 단축키를 처리하도록 변경했다.
+
+설치본에서 포커스 검사 3회가 모두 통과했다. Finder와 Chrome을 실제로 전환하고 첫 획 직후 E·F와 ⌘ 선택 및 해제, 도움말 닫기 직후 V, 툴바 이후 두께와 색상, 텍스트 입력과 노트 두 개의 독립적인 도구 상태를 확인했다. 마우스와 키보드 이벤트는 앱에 직접 보냈다. 실물 키보드, Sidecar 및 Apple Pencil은 검사에 포함하지 않았다.
+
+일반 앱 검사와 툴바 검사도 통과했다. 코어 테스트는 디버그와 릴리스 구성에서 각각 52개가 통과했다.
+
+## 0.16.2 채팅에서 Sidecar 필기로 복귀
+
+이전 검사는 단축키를 노트에 직접 전달해 다른 앱으로 키가 전달되는 문제를 검출할 수 없었다. 별도 프로세스의 입력란을 만들고 대상 앱을 지정하지 않은 키 이벤트를 macOS로 보냈다. 수정 전에는 다른 앱의 패널이 키보드 입력을 유지해 E가 입력란에 들어가는 경우를 재현했다. 첫 수정 후에는 두 번째 전환에서 문제가 남아 있어 다음 필기 시작 시에도 입력 대상을 갱신했다.
+
+설치본에서 기본 화면의 일반 창·비활성화 패널과 Sidecar 화면의 테스트 노트를 사용했다. 두 종류의 창에서 시스템 드래그와 편집 창에 직접 전달하는 획을 각각 두 번씩 검사했다. 최종 검사 8회에서 E와 F가 모두 지우개와 펜으로 전환됐고 채팅창의 내용이 유지됐다. 중간에 채팅창을 다시 클릭하면 글자를 입력할 수 있었다. 실제 Apple Pencil 접촉과 개인 채팅 앱의 대화 입력은 검사하지 않았다.
+
+일반 활성화 호출을 생략한 별도 진단 빌드에서도 기존 프로세스가 다시 활성화되는 것을 확인했다. 이 추가 활성화 요청은 같은 번들 ID로 실행 중인 앱이 하나일 때만 사용한다. 설치본에서 Finder 검사 도중 Chrome이 전면으로 바뀌어 한 번 시간 초과가 발생했고, 재검사에서 Finder·Chrome 전환과 도움말·텍스트 편집·문서 두 개 검사가 통과했다. 일반 앱 검사, 툴바 검사와 코어 테스트 52개도 통과했다.
+
+## 0.16.3 사각형 모눈 정렬
+
+디버그와 릴리스 구성에서 코어 테스트가 각각 54개 통과했다. 모눈 간격 20pt와 30pt에서 두 축을 독립적으로 맞추는 동작, 얇은 사각형의 폭과 높이 보존, 확대 상태의 정렬 범위와 역방향 정사각형을 검사했다.
+
+진단 빌드에서 같은 드래그를 일반 사각형, ⌥로 정렬 해제, ⌘로 정사각형 제한, 그리기 완료 순으로 렌더링해 비교했다. 표시가 실제 시작·끝 모서리를 따라갔고, 완료 후 표시가 사라졌다. 문서를 인코딩한 뒤 다시 읽어 정사각형의 위치와 한 변 길이 140pt가 유지되는 것을 확인했다. 앱 검사는 합성 입력을 사용했으며 실물 Apple Pencil은 포함하지 않았다.
+
+## 0.16.4 사각형 시작점 고정
+
+디버그와 릴리스에서 코어 테스트가 각각 55개 통과했다. 얇은 사각형, 작은 정사각형, 드래그 방향 전환에서도 처음 붙은 모서리가 고정됐다. 설치본의 앱 자체 검사에서 시작점 미리보기, ⌥ 정렬 해제와 복귀, 모눈 정렬 및 저장을 확인했다.
+
+진단 빌드의 편집 창에 macOS 포인터 이동 이벤트를 보내 (123, 98)에서 (120, 100) 교차점이 표시되는 것을 확인했다. 같은 위치에서 합성 입력으로 왼쪽 아래까지 그린 폭 4pt 사각형의 오른쪽 위 모서리는 (120, 100)에 남았다. 별도 렌더링 검사에서 누르기 전과 직후 이미지가 일치했고, 폭을 넓힌 뒤 저장하고 다시 읽은 좌표도 일치했다. 실물 Apple Pencil 입력은 검사하지 않았다.

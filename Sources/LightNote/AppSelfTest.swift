@@ -7,7 +7,461 @@ import os
 @MainActor
 enum AppSelfTest {
     struct Failure: Error { let message: String }
+    /// Same first page at each size. Time actual bitmap drawing without display refresh or file I/O.
+    static func benchmarkRendering() throws {
+        func time(_ block: () -> Void) -> Double {
+            let start = ProcessInfo.processInfo.systemUptime
+            block()
+            return (ProcessInfo.processInfo.systemUptime - start) * 1000
+        }
+        for count in [1_000, 50_000] {
+            let doc = NoteDocument()
+            doc.undoManager?.disableUndoRegistration()
+            doc.state.note.strokes = (0..<count).map { i in
+                let x = Double(i % 25) * 30 + 14
+                let y = Double(i / 25) * 32 + 14
+                let samples = (0..<8).map { j in
+                    InkSample(x: x + Double(j) * 3, y: y + Double((i+j) % 5) * 2, time: Double(j))
+                }
+                return InkStroke(color: i.isMultiple(of: 2) ? .blue : .black, width: 2, samples: samples)
+            }
+            let viewport = CGRect(x: 0, y: 0, width: 760, height: 640)
+            let patch = CGRect(x: 320, y: 256, width: 96, height: 96)
+            guard let context = CGContext(data: nil, width: 760, height: 640, bitsPerComponent: 8, bytesPerRow: 3040,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { throw Failure(message: "No bitmap context") }
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            var canvas: InkCanvasView!
+            func draw(_ rect: CGRect) {
+                context.saveGState()
+                context.clip(to: rect)
+                canvas.draw(rect)
+                context.restoreGState()
+            }
+            let first = time { canvas = InkCanvasView(state: doc.state); draw(viewport) }
+            let digest = RecoveryJournal.digest(Data(bytes: context.data!, count: 3040 * 640))
+            print("strokes=\(count) setup+first_ms=\(first) pixels=\(digest.base64EncodedString())")
+            for (name, rect) in [("viewport", viewport), ("patch", patch)] {
+                let times = (0..<41).map { _ in time { draw(rect) } }.sorted()
+                print("\(name) median_ms=\(times[20]) p95_ms=\(times[38])")
+            }
+            doc.close()
+        }
+    }
+
+    private static func testPartialRedraws() throws {
+        let doc = NoteDocument()
+        defer { doc.updateChangeCount(.changeCleared); doc.close() }
+        doc.state.note.paperStyle = .blank
+        let canvas = InkCanvasView(state: doc.state)
+        doc.undoManager?.groupsByEvent = false
+        func edit(_ block: () -> Void) {
+            doc.undoManager?.beginUndoGrouping()
+            block()
+            doc.undoManager?.endUndoGrouping()
+        }
+        // Render two small regions in different cells, without any full redraw.
+        func pixels(_ x: CGFloat) -> Data {
+            let context = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 128,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            let area = CGRect(x: x - 16, y: 112, width: 32, height: 32)
+            context.translateBy(x: -area.minX, y: -area.minY)
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            canvas.draw(area)
+            return Data(bytes: context.data!, count: 128 * 32)
+        }
+        let blank = pixels(128)
+        let dot = InkStroke(color: .blue, width: 8, samples: [InkSample(x: 128, y: 128, time: 0)])
+        let line = InkStroke(color: .red, width: 3, samples: [
+            InkSample(x: 115, y: 128, time: 0), InkSample(x: 141, y: 128, time: 1)])
+        edit { doc.append(dot) }
+        let blue = pixels(128)
+        edit { doc.append(line) }
+        let layered = pixels(128)
+        guard blue != blank, layered != blue, pixels(640) == blank else {
+            throw Failure(message: "Partial redraw lost inserted strokes")
+        }
+        edit { doc.moveStrokes(ids: [line.id], by: CGSize(width: 512, height: 0)) }
+        guard pixels(128) == blue, pixels(640) != blank else {
+            throw Failure(message: "Moved stroke left stale pixels or disappeared")
+        }
+        doc.undoInk(nil)
+        guard pixels(128) == layered, pixels(640) == blank else {
+            throw Failure(message: "Undo did not restore cached geometry")
+        }
+        edit { doc.eraseStrokes(ids: [dot.id]) }
+        guard pixels(128) != layered else { throw Failure(message: "Erased dot still rendered") }
+        doc.undoInk(nil)
+        guard pixels(128) == layered else { throw Failure(message: "Restored object changed paint order") }
+        var changed = line
+        changed.samples[0].x += 512
+        changed.samples[1].x += 512
+        var replacement = NoteFile(strokes: [changed])
+        replacement.paperStyle = .blank
+        try doc.read(from: replacement.encoded(), ofType: "com.lightnote.note")
+        guard pixels(128) == blank, pixels(640) != blank else {
+            throw Failure(message: "Reload reused a stale path for the same stroke ID")
+        }
+        print("PARTIAL_REDRAW_TEST_PASSED")
+    }
+
+    private static func sendMouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat,
+                                  _ flags: NSEvent.ModifierFlags, to canvas: InkCanvasView) {
+        let point = canvas.convert(CGPoint(x: x, y: y), to: nil)
+        let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: flags,
+            timestamp: 1, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!
+        switch type {
+        case .mouseMoved: canvas.mouseMoved(with: event)
+        case .leftMouseDown: canvas.mouseDown(with: event)
+        case .leftMouseDragged: canvas.mouseDragged(with: event)
+        default: canvas.mouseUp(with: event)
+        }
+    }
+
+    private static func sendOptionChange(_ flags: NSEvent.ModifierFlags, to canvas: InkCanvasView) {
+        canvas.flagsChanged(with: NSEvent.keyEvent(with: .flagsChanged, location: .zero,
+            modifierFlags: flags, timestamp: 1, windowNumber: 0, context: nil,
+            characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 58)!)
+    }
+
+    private static func testMoveAlignment() throws {
+        let doc = NoteDocument()
+        defer { doc.updateChangeCount(.changeCleared); doc.close() }
+        func box(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ color: InkColor) -> InkStroke {
+            InkStroke.shape(.rectangle, from: CGPoint(x: x, y: y), to: CGPoint(x: x+w, y: y+h),
+                            constrained: false, color: color, width: 2)!
+        }
+        var reference = box(230, 380, 140, 60, .black)
+        reference.locked = true
+        let original = [box(60, 60, 30, 60, .blue), box(110, 60, 30, 60, .blue),
+                        reference, box(485, 180, 100, 110, .black)]
+        doc.state.note.strokes = original
+        let canvas = InkCanvasView(state: doc.state)
+        doc.state.selectTool(.selection)
+        doc.undoManager?.groupsByEvent = false
+        func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) {
+            sendMouse(type, x, y, [], to: canvas)
+        }
+        mouse(.leftMouseDown, 45, 45)
+        mouse(.leftMouseUp, 155, 135)
+        mouse(.leftMouseDown, 100, 90)
+        mouse(.leftMouseDragged, 297, 238)
+        guard canvas.alignmentGuides.count == 2, doc.state.note.strokes == original,
+              let lock = canvas.subviews.compactMap({ $0 as? NSButton }).first, lock.frame.midX == 300 else {
+            throw Failure(message: "Group snap preview or lock position incorrect")
+        }
+        sendOptionChange(.option, to: canvas)
+        guard canvas.alignmentGuides.isEmpty, lock.frame.midX == 297 else {
+            throw Failure(message: "Option did not immediately release alignment")
+        }
+        sendOptionChange([], to: canvas)
+        guard canvas.alignmentGuides.count == 2, lock.frame.midX == 300 else {
+            throw Failure(message: "Option release did not restore alignment")
+        }
+        let area = CGRect(x: 0, y: 0, width: 660, height: 480)
+        func snapshot() -> NSBitmapImageRep {
+            let bitmap = canvas.bitmapImageRepForCachingDisplay(in: area)!
+            canvas.cacheDisplay(in: area, to: bitmap)
+            return bitmap
+        }
+        func pink(_ bitmap: NSBitmapImageRep) -> Bool {
+            let x = Int(300 * CGFloat(bitmap.pixelsWide) / area.width)
+            let y = Int(330 * CGFloat(bitmap.pixelsHigh) / area.height)
+            return (x-2...x+2).contains { column in
+                guard let pixel = bitmap.colorAt(x: column, y: y)?.usingColorSpace(.sRGB) else { return false }
+                return pixel.redComponent - pixel.greenComponent > 0.3
+            }
+        }
+        let preview = snapshot()
+        guard pink(preview) else { throw Failure(message: "Alignment guide missing from canvas") }
+        doc.undoManager?.beginUndoGrouping()
+        mouse(.leftMouseUp, 297, 238)
+        doc.undoManager?.endUndoGrouping()
+        let moved = doc.state.note.strokes
+        guard canvas.alignmentGuides.isEmpty, !pink(snapshot()), lock.frame.midX == 300,
+              moved[0].pointBounds.minX == 260, moved[1].pointBounds.minX == 310,
+              moved[0].pointBounds.midY == 235, moved.suffix(2) == original.suffix(2) else {
+            throw Failure(message: "Snap commit moved a reference, changed spacing or left a guide")
+        }
+        doc.undoInk(nil)
+        guard doc.state.note.strokes == original else { throw Failure(message: "Snap undo changed the group") }
+        doc.redoInk(nil)
+        guard doc.state.note.strokes == moved else { throw Failure(message: "Snap redo changed the group") }
+        mouse(.leftMouseDown, 300, 235)
+        mouse(.leftMouseDragged, 298, 237)
+        canvas.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 2, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+            isARepeat: false, keyCode: 53)!)
+        guard canvas.alignmentGuides.isEmpty, doc.state.note.strokes == moved else {
+            throw Failure(message: "Cancelled alignment left guides or modified the note")
+        }
+        print("MOVE_ALIGNMENT_TEST_PASSED")
+    }
+
+    private static func testGridSnap() throws {
+        let doc = NoteDocument()
+        defer { doc.updateChangeCount(.changeCleared); doc.close() }
+        doc.undoManager?.disableUndoRegistration()
+        doc.state.note.paperStyle = .grid
+        doc.state.width = 3
+        let canvas = InkCanvasView(state: doc.state)
+        func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat, _ flags: NSEvent.ModifierFlags = []) {
+            sendMouse(type, x, y, flags, to: canvas)
+        }
+        let raw = [CGPoint(x: 123, y: 78), CGPoint(x: 297, y: 203)]
+        let snapped = [CGPoint(x: 120, y: 80), CGPoint(x: 300, y: 200)]
+        mouse(.leftMouseDown, 123, 78, .shift)
+        mouse(.leftMouseDragged, 297, 203, .shift)
+        guard canvas.alignmentGuides.count == 4, canvas.displayedStroke?.samples.map(\.point) == snapped else {
+            throw Failure(message: "Grid line preview missed an intersection")
+        }
+        sendOptionChange([.shift, .option], to: canvas)
+        guard canvas.alignmentGuides.isEmpty, canvas.displayedStroke?.samples.map(\.point) == raw else {
+            throw Failure(message: "Option did not restore raw line endpoints")
+        }
+        sendOptionChange(.shift, to: canvas)
+        guard canvas.alignmentGuides.count == 4 else { throw Failure(message: "Missing restored grid marks") }
+        mouse(.leftMouseUp, 297, 203, .shift)
+        guard canvas.alignmentGuides.isEmpty, doc.state.note.strokes.last?.samples.map(\.point) == snapped else {
+            throw Failure(message: "Saved line differs from grid preview")
+        }
+        doc.state.selectTool(.selection)
+        mouse(.leftMouseDown, 100, 60)
+        mouse(.leftMouseUp, 320, 220)
+        mouse(.leftMouseDown, 210, 140)
+        mouse(.leftMouseDragged, 251, 179)
+        guard canvas.alignmentGuides.count == 2 else { throw Failure(message: "Missing grid move guides") }
+        mouse(.leftMouseUp, 251, 179)
+        guard canvas.alignmentGuides.isEmpty, doc.state.note.strokes.first?.samples.map(\.point)
+            == [CGPoint(x: 160, y: 120), CGPoint(x: 340, y: 240)] else {
+            throw Failure(message: "Moving a thick line changed its endpoints relative to the grid")
+        }
+        doc.state.selectTool(.arrow)
+        mouse(.leftMouseDown, 43, 39)
+        mouse(.leftMouseDragged, 177, 81)
+        sendOptionChange(.option, to: canvas)
+        guard canvas.alignmentGuides.isEmpty else { throw Failure(message: "Arrow ignored Option") }
+        sendOptionChange([], to: canvas)
+        guard canvas.alignmentGuides.count == 4 else { throw Failure(message: "Arrow grid marks missing") }
+        mouse(.leftMouseUp, 177, 81)
+        let arrow = InkStroke.shape(.arrow, from: CGPoint(x: 40, y: 40), to: CGPoint(x: 180, y: 80),
+                                    constrained: false, color: doc.state.color, width: doc.state.width)
+        guard canvas.alignmentGuides.isEmpty, doc.state.note.strokes.last?.samples.map(\.point) == arrow?.samples.map(\.point) else {
+            throw Failure(message: "Arrowhead does not match snapped shaft")
+        }
+        doc.state.selectTool(.rectangle)
+        let countBeforeHover = doc.state.note.strokes.count
+        mouse(.mouseMoved, 38, 62)
+        let marks = canvas.alignmentGuides
+        guard marks == [
+            MoveAlignment.Guide(start: CGPoint(x: 40, y: 58), end: CGPoint(x: 40, y: 62)),
+            MoveAlignment.Guide(start: CGPoint(x: 38, y: 60), end: CGPoint(x: 42, y: 60))
+        ] else { throw Failure(message: "Rectangle did not preview its starting intersection") }
+        sendOptionChange(.option, to: canvas)
+        guard canvas.alignmentGuides.isEmpty else { throw Failure(message: "Option kept hover marks") }
+        sendOptionChange([], to: canvas)
+        guard canvas.alignmentGuides == marks, doc.state.note.strokes.count == countBeforeHover else {
+            throw Failure(message: "Hover changed the note or lost its starting point")
+        }
+        mouse(.leftMouseDown, 38, 62)
+        guard canvas.alignmentGuides == marks else { throw Failure(message: "First press moved the preview") }
+        mouse(.leftMouseDragged, 42, 63)
+        guard canvas.alignmentGuides == marks else { throw Failure(message: "First small drag displaced the anchor") }
+        mouse(.leftMouseDragged, 42, 119)
+        guard canvas.alignmentGuides.starts(with: marks) else { throw Failure(message: "Narrow drag displaced the anchor") }
+        mouse(.leftMouseUp, 42, 119)
+        guard canvas.alignmentGuides.isEmpty,
+              doc.state.note.strokes.last?.pointBounds == CGRect(x: 40, y: 60, width: 4, height: 60) else {
+            throw Failure(message: "Narrow rectangle lost its start or width on release")
+        }
+        mouse(.mouseMoved, 38, 62)
+        mouse(.mouseMoved, 50, 70)
+        guard canvas.alignmentGuides.isEmpty else { throw Failure(message: "Stale rectangle hover marks") }
+        print("RECTANGLE_START_SNAP_TEST_PASSED")
+        mouse(.leftMouseDown, 123, 78)
+        guard canvas.alignmentGuides.count == 2 else { throw Failure(message: "Missing first rectangle corner") }
+        mouse(.leftMouseDragged, 297, 203)
+        guard canvas.alignmentGuides.count == 4 else { throw Failure(message: "Missing rectangle corner marks") }
+        sendOptionChange(.option, to: canvas)
+        guard canvas.alignmentGuides.isEmpty else { throw Failure(message: "Option kept rectangle marks") }
+        sendOptionChange([], to: canvas)
+        guard canvas.alignmentGuides.count == 4 else { throw Failure(message: "Rectangle marks did not return") }
+        mouse(.leftMouseUp, 297, 203)
+        guard canvas.alignmentGuides.isEmpty, doc.state.note.strokes.last?.tool == "rectangle",
+              doc.state.note.strokes.last?.pointBounds == CGRect(x: 120, y: 80, width: 180, height: 120) else {
+            throw Failure(message: "Saved rectangle missed snapped edges")
+        }
+        mouse(.leftMouseDown, 298, 203)
+        mouse(.leftMouseDragged, 177, 159)
+        sendOptionChange(.command, to: canvas)
+        let corner = MoveAlignment.Guide(start: CGPoint(x: 180, y: 78), end: CGPoint(x: 180, y: 82))
+        guard canvas.alignmentGuides.contains(corner) else { throw Failure(message: "Square marks missed visible corner") }
+        mouse(.leftMouseUp, 177, 159, .command)
+        guard canvas.alignmentGuides.isEmpty,
+              doc.state.note.strokes.last?.pointBounds == CGRect(x: 180, y: 80, width: 120, height: 120) else {
+            throw Failure(message: "Reverse grid square lost its proportions")
+        }
+        for (paper, flags): (PaperStyle, NSEvent.ModifierFlags) in [(.grid, .option), (.blank, [])] {
+            doc.state.note.paperStyle = paper
+            mouse(.leftMouseDown, 123, 78, flags)
+            mouse(.leftMouseDragged, 297, 203, flags)
+            guard canvas.alignmentGuides.isEmpty else { throw Failure(message: "Unexpected rectangle snapping") }
+            mouse(.leftMouseUp, 297, 203, flags)
+            guard doc.state.note.strokes.last?.pointBounds == CGRect(x: 123, y: 78, width: 174, height: 125) else {
+                throw Failure(message: "Free rectangle changed dimensions")
+            }
+        }
+        print("RECTANGLE_GRID_SNAP_TEST_PASSED")
+        doc.state.selectTool(.pen)
+        for (paper, flags): (PaperStyle, NSEvent.ModifierFlags) in [(.grid, []), (.grid, [.option, .shift]), (.blank, .shift)] {
+            doc.state.note.paperStyle = paper
+            mouse(.leftMouseDown, 123, 78, flags)
+            mouse(.leftMouseUp, 297, 203, flags)
+            guard doc.state.note.strokes.last?.samples.map(\.point) == raw else {
+                throw Failure(message: "Unexpected grid snap for free ink, Option or plain paper")
+            }
+        }
+        print("GRID_SNAP_TEST_PASSED")
+    }
+
+    private static func testResizeWidths() throws {
+        let doc = NoteDocument()
+        defer { doc.updateChangeCount(.changeCleared); doc.close() }
+        doc.undoManager?.groupsByEvent = false
+        doc.state.note.paperStyle = .blank
+        let box = InkStroke.shape(.rectangle, from: CGPoint(x: 60, y: 60), to: CGPoint(x: 240, y: 160),
+                                  constrained: false, color: .blue, width: 2)!
+        let line = InkStroke(width: 4, samples: [
+            InkSample(x: 80, y: 100, time: 0), InkSample(x: 140, y: 100, time: 1)
+        ])
+        let dot = InkStroke(width: 6, samples: [InkSample(x: 195, y: 100, time: 0)])
+        var arrow = InkStroke(color: .red, width: 1.5, samples: [
+            InkSample(x: 80, y: 138, time: 0), InkSample(x: 120, y: 125, time: 1),
+            InkSample(x: 160, y: 138, time: 2)
+        ])
+        arrow.tool = "freeArrow"
+        let original = [box, line, dot, arrow]
+        doc.state.note.strokes = original
+        let canvas = InkCanvasView(state: doc.state)
+        doc.state.selectTool(.selection)
+        let penWidth = doc.state.width
+        func checkPixels() throws {
+            let area = CGRect(x: 0, y: 0, width: 500, height: 320)
+            let bitmap = canvas.bitmapImageRepForCachingDisplay(in: area)!
+            canvas.cacheDisplay(in: area, to: bitmap)
+            let scale = CGFloat(bitmap.pixelsHigh) / area.height
+            // Both centers lie at y=148 after a 2x drag about (52,52).
+            for (x, width): (CGFloat, CGFloat) in [(168, 8), (338, 12)] {
+                let column = Int(x * scale)
+                let dark = (Int(138 * scale)..<Int(158 * scale)).filter { row in
+                    guard let color = bitmap.colorAt(x: column, y: row)?.usingColorSpace(.sRGB) else { return false }
+                    return color.greenComponent < 0.5
+                }
+                guard abs(CGFloat(dark.count) / scale - width) <= 0.5 else {
+                    throw Failure(message: "Resize pixels at x=\(x) expected \(width) pt, got \(dark.count) px at \(scale)x")
+                }
+            }
+        }
+        sendMouse(.leftMouseDown, 40, 40, [], to: canvas)
+        sendMouse(.leftMouseUp, 270, 180, [], to: canvas)
+        sendMouse(.leftMouseDown, 248, 168, [], to: canvas)
+        sendMouse(.leftMouseDragged, 346, 226, [], to: canvas)
+        sendMouse(.leftMouseDragged, 444, 284, [], to: canvas)
+        try checkPixels()
+        guard doc.state.note.strokes == original,
+              let lock = canvas.subviews.compactMap({ $0 as? NSButton }).first else {
+            throw Failure(message: "Resize preview mutated the note or lost the selection")
+        }
+        let previewFrame = lock.frame
+        doc.undoManager?.beginUndoGrouping()
+        sendMouse(.leftMouseUp, 444, 284, [], to: canvas)
+        doc.undoManager?.endUndoGrouping()
+        try checkPixels()
+        guard lock.frame == previewFrame else { throw Failure(message: "Selection jumped on resize release") }
+        let enlarged = doc.state.note.strokes
+        let reopened = try NoteFile.decode(doc.data(ofType: "com.lightnote.note"))
+        guard enlarged.map(\.width) == [4, 8, 12, 3], reopened.strokes == enlarged, doc.state.width == penWidth else {
+            throw Failure(message: "Group resize lost relative widths, persisted geometry or active pen setting")
+        }
+        doc.undoInk(nil)
+        guard doc.state.note.strokes == original else { throw Failure(message: "Resize width undo failed") }
+        doc.redoInk(nil)
+        guard doc.state.note.strokes == enlarged else { throw Failure(message: "Resize width redo failed") }
+        print("RESIZE_WIDTH_TEST_PASSED")
+    }
+
+    private static func writeWorkbook(to url: URL) throws {
+        var note = NoteFile()
+        note.paperStyle = .blank
+        note.pageWidth = 400
+        note.pageHeight = 600
+        for page in 0..<2 {
+            note.strokes.append(InkStroke(color: page == 0 ? .blue : .red, width: 22, samples: [
+                InkSample(x: 80, y: 120 + Double(page) * 600, time: 1)
+            ]))
+        }
+        try note.exportPDF(to: url, style: AppPreferences.shared.notePaper)
+    }
+
+    private static func testPDFCanvas() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pdf")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try writeWorkbook(to: file)
+        let doc = NoteDocument()
+        defer { doc.updateChangeCount(.changeCleared); doc.close() }
+        doc.state.note = try NoteFile.importingPDF(at: file)
+        try FileManager.default.removeItem(at: file)
+        let canvas = InkCanvasView(state: doc.state)
+        let h = doc.state.note.pageHeight
+        guard doc.state.workspacePageCount == 2, canvas.frame.height == h * 2,
+              doc.state.note.strokes.isEmpty else { throw Failure(message: "PDF canvas page layout failed") }
+        func checkBackground(_ view: InkCanvasView) throws {
+            for index in 0..<2 {
+                let area = CGRect(x: 100, y: CGFloat(index)*h + h/5 - 50, width: 100, height: 100)
+                let bitmap = view.bitmapImageRepForCachingDisplay(in: area)!
+                view.cacheDisplay(in: area, to: bitmap)
+                guard let color = bitmap.colorAt(x: bitmap.pixelsWide/2, y: bitmap.pixelsHigh/2)?.usingColorSpace(.sRGB),
+                      index == 0 ? color.blueComponent - color.redComponent > 0.4 : color.redComponent - color.blueComponent > 0.4
+                else { throw Failure(message: "Incorrect background position or page \(index + 1)") }
+            }
+        }
+        try checkBackground(canvas)
+        doc.state.selectTool(.selection)
+        sendMouse(.leftMouseDown, 90, 160, [], to: canvas)
+        sendMouse(.leftMouseUp, 210, 300, [], to: canvas)
+        guard !doc.state.hasSelection else { throw Failure(message: "PDF selected as ink") }
+        doc.state.selectTool(.pen)
+        doc.undoManager?.groupsByEvent = false
+        doc.undoManager?.beginUndoGrouping()
+        sendMouse(.leftMouseDown, 100, h+310, [], to: canvas)
+        sendMouse(.leftMouseUp, 280, h+310, [], to: canvas)
+        doc.undoManager?.endUndoGrouping()
+        let saved = try doc.data(ofType: "com.lightnote.note")
+        doc.state.selectTool(.eraser)
+        doc.undoManager?.beginUndoGrouping()
+        sendMouse(.leftMouseDown, 170, h+310, [], to: canvas)
+        sendMouse(.leftMouseUp, 170, h+310, [], to: canvas)
+        doc.undoManager?.endUndoGrouping()
+        guard doc.state.note.strokes.isEmpty else { throw Failure(message: "Ink over PDF could not be erased") }
+        try checkBackground(canvas)
+        doc.undoInk(nil)
+        let reopened = try NoteFile.decode(saved)
+        guard doc.state.note == reopened, reopened.strokes.count == 1 else { throw Failure(message: "PDF undo or reopen failed") }
+        try reopened.exportPDF(to: file, style: AppPreferences.shared.notePaper)
+        guard CGPDFDocument(file as CFURL)?.numberOfPages == 2 else { throw Failure(message: "PDF export lost pages") }
+        print("PDF_CANVAS_TEST_PASSED")
+    }
+
     static func run() throws {
+        try testPartialRedraws()
+        try testMoveAlignment()
+        try testGridSnap()
+        try testResizeWidths()
+        try testPDFCanvas()
         func expect(_ value: @autoclosure () -> Bool, _ message: String) throws {
             if !value() { throw Failure(message: message) }
         }
@@ -369,7 +823,8 @@ enum AppSelfTest {
         canvas.mouseUp(with: event(.leftMouseUp, frame.maxX+frame.width, frame.maxY+frame.height, 810))
         end()
         let enlarged = doc.state.note.strokes.first { $0.id == rectangle.id }!
-        try expect(abs(enlarged.pointBounds.width-200) < 1e-9 && abs(enlarged.pointBounds.height-100) < 1e-9,
+        try expect(abs(enlarged.pointBounds.width-200) < 1e-9 && abs(enlarged.pointBounds.height-100) < 1e-9 &&
+                   abs(enlarged.width - 2 * rectangle.width) < 1e-9,
                    "Corner handle did not enlarge shape")
         try expect(doc.state.note.strokes.last == circle, "Resize changed unselected circle")
         doc.undoInk(nil)
@@ -397,6 +852,9 @@ enum AppSelfTest {
             canvas.mouseUp(with:event(.leftMouseUp,target.x,target.y,810.4))
             end()
             let changed = doc.state.note.strokes.first { $0.id == rectangle.id }!
+            let factor = horizontal ? changed.pointBounds.width / 100 : changed.pointBounds.height / 50
+            try expect(abs(changed.width - rectangle.width * sqrt(factor)) < 1e-9,
+                       "Side handle did not scale stroke thickness")
             try expect(horizontal
                 ? abs(changed.pointBounds.height-50) < 1e-9 && changed.pointBounds.width > 100
                 : abs(changed.pointBounds.width-100) < 1e-9 && changed.pointBounds.height > 50,
@@ -409,7 +867,8 @@ enum AppSelfTest {
         canvas.mouseUp(with: event(.leftMouseUp, frame.midX, frame.midY, 812))
         end()
         let smaller = doc.state.note.strokes.first { $0.id == rectangle.id }!
-        try expect(abs(smaller.pointBounds.width-50) < 1e-9 && abs(smaller.pointBounds.height-25) < 1e-9,
+        try expect(abs(smaller.pointBounds.width-50) < 1e-9 && abs(smaller.pointBounds.height-25) < 1e-9 &&
+                   abs(smaller.width - rectangle.width / 2) < 1e-9,
                    "Opposite corner handle did not shrink shape")
         doc.undoInk(nil)
         let shapeFile = try NoteFile.decode(doc.data(ofType: "com.lightnote.note"))
@@ -589,7 +1048,9 @@ enum AppSelfTest {
         destinationDoc.undoManager?.beginUndoGrouping()
         destinationDoc.transformStrokes(ids: [imageObject.id], using: CGAffineTransform(scaleX: 2, y: 2))
         destinationDoc.undoManager?.endUndoGrouping()
-        try expect(destinationDoc.state.note.strokes.last!.imagePNG == imageObject.imagePNG && destinationDoc.state.note.strokes.last!.bounds.width > imageObject.bounds.width, "Image resize damaged payload")
+        try expect(destinationDoc.state.note.strokes.last!.imagePNG == imageObject.imagePNG &&
+                   destinationDoc.state.note.strokes.last!.width == imageObject.width &&
+                   destinationDoc.state.note.strokes.last!.bounds.width > imageObject.bounds.width, "Image resize damaged payload")
         // Export a mixed selection, including an embedded image and overlapping ink.
         let selectedImage = destinationDoc.state.note.strokes.last!
         let imageA = selectedImage.samples[0].point, imageB = selectedImage.samples[1].point
@@ -701,7 +1162,8 @@ enum AppSelfTest {
         destinationCanvas.cacheDisplay(in:destinationCanvas.bounds,to:lockBitmap)
         let buttonBeforeDrag = lockButton.frame
         func selectionDragEvent(_ type:NSEvent.EventType,_ point:CGPoint,_ time:Double) -> NSEvent {
-            NSEvent.mouseEvent(with:type,location:destinationCanvas.convert(point,to:nil),modifierFlags:[],timestamp:time,
+            // This check expects the exact pointer offset even near other pasted objects.
+            NSEvent.mouseEvent(with:type,location:destinationCanvas.convert(point,to:nil),modifierFlags:.option,timestamp:time,
                 windowNumber:0,context:nil,eventNumber:0,clickCount:1,pressure:0)!
         }
         let dragStart = CGPoint(x:exportedRect.midX,y:exportedRect.midY)
@@ -1397,26 +1859,17 @@ extension AppSelfTest {
 
 extension AppSelfTest {
     static func testDrawingFocus(returnTo original: NSRunningApplication?) async throws {
-        func waitFor(line: Int = #line, _ predicate: () -> Bool) async throws {
-            for _ in 0..<500 {
-                if predicate() { return }
-                try await Task.sleep(for:.milliseconds(10))
-            }
-            throw Failure(message:"Focus transition timed out at line \(line)")
-        }
         let oldDelay = NSDocumentController.shared.autosavingDelay
         NSDocumentController.shared.autosavingDelay = 60
         defer { NSDocumentController.shared.autosavingDelay = oldDelay }
         let doc = NoteDocument()
         NSDocumentController.shared.addDocument(doc)
         doc.makeWindowControllers()
-        let window=doc.windowControllers[0].window!
-        let canvas=InkCanvasView(state:doc.state)
-        window.contentView=canvas
-        doc.undoManager?.groupsByEvent=false
-        let other=NSWindow(contentRect:NSRect(x:100,y:100,width:300,height:200),styleMask:[.titled,.closable],backing:.buffered,defer:false)
-        other.isReleasedWhenClosed=false
-        let field=NSTextField(frame:NSRect(x:20,y:20,width:200,height:30))
+        let window = doc.windowControllers[0].window!
+        let other = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 300, height: 200),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        other.isReleasedWhenClosed = false
+        let field = NSTextField(frame: NSRect(x: 20, y: 20, width: 200, height: 30))
         other.contentView!.addSubview(field)
         defer {
             doc.updateChangeCount(.changeCleared); doc.close(); other.close()
@@ -1425,61 +1878,170 @@ extension AppSelfTest {
                 original.activate(options: [])
             }
         }
-        func event(_ type: NSEvent.EventType,_ point:CGPoint,_ time:Double) -> NSEvent {
-            NSEvent.mouseEvent(with:type,location:canvas.convert(point,to:nil),modifierFlags:[],timestamp:time,windowNumber:window.windowNumber,context:nil,eventNumber:0,clickCount:1,pressure:0)!
+        func frontmost(_ app: NSRunningApplication) -> Bool {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
         }
-        NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps])
-        NSApp.activate()
-        try await waitFor { NSApp.isActive }
+        func waitFor(_ phase: String, _ predicate: () -> Bool) async throws {
+            for _ in 0..<500 {
+                if predicate() { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "none"
+            let responder = window.firstResponder.map { String(describing: type(of: $0)) } ?? "none"
+            throw Failure(message: "\(phase) timed out: front=\(front), active=\(NSApp.isActive), " +
+                "key=\(window.isKeyWindow), main=\(window.isMainWindow), responder=\(responder)")
+        }
+        // A directly launched executable may not become active until it has a visible window.
         window.makeKeyAndOrderFront(nil)
-        other.makeKeyAndOrderFront(nil); other.makeFirstResponder(field)
-        try await waitFor { other.isKeyWindow }
-        guard !window.isKeyWindow else { throw Failure(message:"Focus fixture did not switch windows") }
-        doc.undoManager?.beginUndoGrouping()
-        canvas.mouseDown(with:event(.leftMouseDown,CGPoint(x:30,y:30),1))
-        guard window.isKeyWindow, window.isMainWindow, window.firstResponder === canvas else { throw Failure(message:"Drawing did not focus owning document") }
-        canvas.mouseDragged(with:event(.leftMouseDragged,CGPoint(x:60,y:60),2))
-        canvas.mouseUp(with:event(.leftMouseUp,CGPoint(x:90,y:50),3))
-        doc.undoManager?.endUndoGrouping()
-        guard doc.state.note.strokes.count == 1, doc.state.note.strokes[0].samples.first!.point == CGPoint(x:30,y:30) else { throw Failure(message:"First click was lost on window switch") }
-        guard let finder=NSRunningApplication.runningApplications(withBundleIdentifier:"com.apple.finder").first else { throw Failure(message:"Finder not running for cross-app activation test") }
-        finder.activate(options: [])
-        try await waitFor { NSWorkspace.shared.frontmostApplication?.processIdentifier == finder.processIdentifier && !NSApp.isActive }
-        doc.undoManager?.beginUndoGrouping()
-        canvas.mouseDown(with:event(.leftMouseDown,CGPoint(x:100,y:100),4))
-        try await waitFor { NSApp.isActive && NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier && window.isKeyWindow && window.firstResponder === canvas }
-        canvas.mouseDragged(with:event(.leftMouseDragged,CGPoint(x:130,y:110),5))
-        canvas.mouseUp(with:event(.leftMouseUp,CGPoint(x:160,y:120),6))
-        doc.undoManager?.endUndoGrouping()
-        guard window.isMainWindow, doc.state.note.strokes.count == 2,
-              doc.state.note.strokes.last!.samples.first!.point == CGPoint(x:100,y:100),
-              doc.state.note.strokes.last!.samples.last!.point == CGPoint(x:160,y:120) else { throw Failure(message:"First cross-app stroke was interrupted") }
-        if let chrome = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first {
-            chrome.activate(options: [])
-            try await waitFor { NSWorkspace.shared.frontmostApplication?.processIdentifier == chrome.processIdentifier && !NSApp.isActive }
-            doc.undoManager?.beginUndoGrouping()
-            canvas.mouseDown(with:event(.leftMouseDown,CGPoint(x:180,y:130),8))
-            // Simulate AppKit assigning the hosting/root responder during activation.
-            window.makeFirstResponder(window)
-            canvas.mouseDragged(with:event(.leftMouseDragged,CGPoint(x:200,y:140),9))
-            try await waitFor { NSApp.isActive && window.isKeyWindow && window.firstResponder === canvas && NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier }
-            canvas.mouseUp(with:event(.leftMouseUp,CGPoint(x:220,y:150),10))
-            doc.undoManager?.endUndoGrouping()
-            guard doc.state.note.strokes.count == 3 else { throw Failure(message:"Chrome activation lost first stroke") }
-            print("CHROME_DRAWING_ACTIVATION_PASSED")
+        NSApp.activate()
+        try await waitFor("Editor launch") { NSApp.isActive && frontmost(.current) && window.isKeyWindow }
+        let root = window.contentView!
+        root.layoutSubtreeIfNeeded()
+        let center = root.convert(CGPoint(x: root.bounds.midX, y: root.bounds.midY), to: root.superview)
+        guard let canvas = root.hitTest(center) as? InkCanvasView, canvas.enclosingScrollView is InkScrollView else {
+            throw Failure(message: "Editor did not route the center of the page to the canvas")
         }
-        let key=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:7,windowNumber:window.windowNumber,context:nil,characters:"e",charactersIgnoringModifiers:"e",isARepeat:false,keyCode:14)!
-        NSApp.sendEvent(key)
-        guard doc.state.tool == .eraser, window.firstResponder === canvas else { throw Failure(message:"Canvas shortcuts did not follow focus") }
+        func focused() -> Bool {
+            NSApp.isActive && frontmost(.current) && window.isKeyWindow && window.isMainWindow
+                && window.firstResponder === canvas
+        }
+        func mouse(_ type: NSEvent.EventType, _ point: CGPoint) {
+            let event = NSEvent.mouseEvent(with: type, location: canvas.convert(point, to: nil),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!
+            NSApp.sendEvent(event)
+        }
+        // scripts/test-chat-focus.swift types into a separate process, then posts
+        // an untargeted shortcut through the system. No key is sent to this window directly.
+        if let readyFile = ProcessInfo.processInfo.environment["LIGHTNOTE_CHAT_TEST_READY"] {
+            let screen = NSScreen.screens.last ?? window.screen!
+            let frame = screen.visibleFrame
+            window.setFrame(NSRect(x: frame.maxX - 820, y: frame.midY - 280, width: 800, height: 560), display: true)
+            root.layoutSubtreeIfNeeded()
+            try await waitFor("Test note ready", focused)
+            let point = window.convertPoint(toScreen: canvas.convert(CGPoint(x: 90, y: 110), to: nil))
+            FileHandle.standardOutput.write(Data("EDITOR_READY \(window.windowNumber) \(point.x) \(point.y)\n".utf8))
+            func takingInput() -> Bool {
+                frontmost(.current) && window.isMainWindow && window.firstResponder === canvas &&
+                    (window as? NoteEditorWindow)?.hasDrawingFocus == true
+            }
+            for turn in 1...2 {
+                try await waitFor("Typing in another app") { FileManager.default.fileExists(atPath: readyFile + "\(turn)") }
+                if CommandLine.arguments.contains("--system-pointer") {
+                    try await waitFor("System stroke") { doc.state.note.strokes.count == turn }
+                } else {
+                    try await Task.sleep(for: .milliseconds(30))
+                    mouse(.leftMouseDown, CGPoint(x: 90, y: 110))
+                    mouse(.leftMouseDragged, CGPoint(x: 120, y: 115))
+                    mouse(.leftMouseUp, CGPoint(x: 145, y: 120))
+                }
+                guard doc.state.note.strokes.count == turn else { throw Failure(message: "First stroke was lost") }
+                FileHandle.standardOutput.write(Data("STROKE_FINISHED \(turn)\n".utf8))
+                try await waitFor("System keyboard focus", takingInput)
+                try await waitFor("System eraser shortcut") { doc.state.tool == .eraser }
+                FileHandle.standardOutput.write(Data("ERASER \(turn)\n".utf8))
+                try await waitFor("System pen shortcut") { doc.state.tool == .pen }
+                guard takingInput() else { throw Failure(message: "Focus returned to chat") }
+                FileHandle.standardOutput.write(Data("PEN \(turn)\n".utf8))
+            }
+            print("Keyboard routing on \(screen.localizedName)")
+            print("CHAT_TO_EDITOR_PASSED")
+            return
+        }
+        func toolKey(_ character: String, _ code: UInt16, windowNumber: Int? = nil) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: windowNumber ?? window.windowNumber, context: nil,
+                characters: character, charactersIgnoringModifiers: character, isARepeat: false, keyCode: code)!
+        }
+        func sendCommand(_ down: Bool) {
+            let flags = NSEvent.keyEvent(with: .flagsChanged, location: .zero,
+                modifierFlags: down ? .command : [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, characters: "",
+                charactersIgnoringModifiers: "", isARepeat: false, keyCode: 55)!
+            NSApp.sendEvent(flags)
+        }
+        func drawAndCheck(_ phase: String, y: CGFloat, quick: Bool = false, displaceResponder: Bool = false) async throws {
+            let count = doc.state.note.strokes.count
+            let start = CGPoint(x: 100, y: y), end = CGPoint(x: 160, y: y + 20)
+            mouse(.leftMouseDown, start)
+            if displaceResponder { window.makeFirstResponder(window) }
+            mouse(.leftMouseDragged, CGPoint(x: 130, y: y + 10))
+            if !quick { try await waitFor("\(phase) during stroke", focused) }
+            mouse(.leftMouseUp, end)
+            if quick {
+                // The first key may arrive before either activation notification.
+                // Reproduce the hosting view taking the responder back on mouse-up.
+                window.makeFirstResponder(window)
+                NSApp.sendEvent(toolKey("ㄷ", 14))
+                guard doc.state.tool == .eraser else {
+                    throw Failure(message: "\(phase) dropped immediate Korean-layout E (active=\(NSApp.isActive), key=\(window.isKeyWindow))")
+                }
+                NSApp.sendEvent(toolKey("ㄹ", 3, windowNumber: 0))
+                guard doc.state.tool == .pen else { throw Failure(message: "\(phase) dropped immediate F") }
+                sendCommand(true)
+                guard doc.state.tool == .selection else { throw Failure(message: "\(phase) dropped immediate Command") }
+                sendCommand(false)
+                guard doc.state.tool == .pen else { throw Failure(message: "\(phase) dropped immediate Command release") }
+            }
+            try await waitFor("\(phase) after stroke", focused)
+            guard doc.state.note.strokes.count == count + 1, let stroke = doc.state.note.strokes.last,
+                  stroke.samples.first?.point == start, stroke.samples.last?.point == end else {
+                throw Failure(message: "\(phase) lost or split the first stroke")
+            }
+            NSApp.sendEvent(toolKey("e", 14))
+            guard doc.state.tool == .eraser, focused() else { throw Failure(message: "\(phase) lost E") }
+            NSApp.sendEvent(toolKey("f", 3))
+            guard doc.state.tool == .pen, focused() else { throw Failure(message: "\(phase) lost F") }
+        }
+
+        other.makeKeyAndOrderFront(nil)
+        other.makeFirstResponder(field)
+        try await waitFor("Other text field") { other.isKeyWindow && !window.isKeyWindow }
+        NSApp.sendEvent(toolKey("e", 14, windowNumber: other.windowNumber))
+        guard field.stringValue == "e", doc.state.tool == .pen else {
+            throw Failure(message: "Background note captured another window's input")
+        }
+        try await drawAndCheck("Window switch", y: 40)
+        // Keep a writable part of the editor exposed when switching to a full-size browser.
+        // This changes only the test window's stacking order. The other app must own focus.
+        window.level = .floating
+        guard let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
+        else { throw Failure(message: "Finder not running for cross-app activation test") }
+        func switchTo(_ app: NSRunningApplication, _ name: String) async throws {
+            guard app.activate(options: []) else { throw Failure(message: "Cannot activate \(name)") }
+            try await waitFor("\(name) activation") {
+                frontmost(app) && !NSApp.isActive && !window.isKeyWindow && window.occlusionState.contains(.visible)
+            }
+        }
+        // Command-up can be delivered to the other application.
+        sendCommand(true)
+        guard doc.state.tool == .selection else { throw Failure(message: "Command did not start selection") }
+        try await switchTo(finder, "Finder")
+        guard doc.state.tool == .pen else { throw Failure(message: "Temporary selection survived deactivation") }
+        try await drawAndCheck("Finder", y: 100)
+        print("FINDER_DRAWING_ACTIVATION_PASSED")
+        if let chrome = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first {
+            try await switchTo(chrome, "Chrome")
+            try await drawAndCheck("Chrome", y: 150, quick: true, displaceResponder: true)
+            print("CHROME_DRAWING_ACTIVATION_PASSED")
+        } else {
+            print("CHROME_DRAWING_ACTIVATION_SKIPPED: not running")
+        }
+        try await switchTo(finder, "Finder")
+        try await drawAndCheck("Quick stroke", y: 200, quick: true, displaceResponder: true)
+        window.level = .normal
+        print("QUICK_STROKE_AND_SHORTCUTS_PASSED")
+        NSApp.sendEvent(toolKey("/", 44))
+        try await waitFor("Shortcut help opened") { window.attachedSheet?.isKeyWindow == true }
+        doc.state.showShortcuts = false
+        try await waitFor("Shortcut help dismissed") { window.attachedSheet == nil && focused() }
+        NSApp.sendEvent(toolKey("v", 9))
+        guard doc.state.tool == .selection else { throw Failure(message: "Lost V after closing help") }
         for responder: NSResponder in [canvas, window] {
             window.makeFirstResponder(responder)
             doc.state.selectTool(.pen)
             for down in [true, false] {
-                let flags = NSEvent.keyEvent(with: .flagsChanged, location: .zero,
-                    modifierFlags: down ? .command : [], timestamp: 11,
-                    windowNumber: window.windowNumber, context: nil, characters: "",
-                    charactersIgnoringModifiers: "", isARepeat: false, keyCode: 55)!
-                NSApp.sendEvent(flags)
+                sendCommand(down)
                 guard doc.state.tool == (down ? .selection : .pen) else {
                     throw Failure(message: "Window modifier routing lost Command selection")
                 }
@@ -1493,30 +2055,54 @@ extension AppSelfTest {
             window.makeFirstResponder(responder)
             guard window.firstResponder !== canvas else { throw Failure(message: "Focus fixture did not leave canvas") }
             doc.state.selectTool(.pen)
-            NSApp.sendEvent(key)
+            NSApp.sendEvent(toolKey("e", 14))
             guard doc.state.tool == .eraser, window.firstResponder === canvas else {
                 throw Failure(message: "Toolbar/root responder swallowed canvas shortcut")
             }
             window.makeFirstResponder(responder)
-            let fKey = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
-                timestamp: 12, windowNumber: window.windowNumber, context: nil,
-                characters: "f", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 3)!
-            NSApp.sendEvent(fKey)
+            NSApp.sendEvent(toolKey("f", 3))
             guard doc.state.tool == .pen, window.firstResponder === canvas else {
                 throw Failure(message: "Window routing lost F pen shortcut")
             }
+        }
+        doc.state.width = 1.5
+        doc.state.color = .black
+        window.makeFirstResponder(button)
+        NSApp.sendEvent(toolKey("]", 30))
+        NSApp.sendEvent(toolKey("2", 19))
+        guard doc.state.width == 2, doc.state.color == AppPreferences.shared.palette[1] else {
+            throw Failure(message: "Thickness or color shortcut lost or processed twice")
         }
         let text = NSTextView(frame: NSRect(x: 0, y: 30, width: 100, height: 30))
         canvas.addSubview(text)
         window.makeFirstResponder(text)
         doc.state.selectTool(.pen)
-        NSApp.sendEvent(key)
-        try await Task.sleep(for: .milliseconds(350))
+        NSApp.sendEvent(toolKey("e", 14))
+        try await Task.sleep(for: .milliseconds(900))
         guard doc.state.tool == .pen, text.string == "e", window.firstResponder === text else {
             throw Failure(message: "Canvas shortcut intercepted text editing")
         }
         window.makeFirstResponder(canvas)
+        print("SHEET_TOOLBAR_AND_TEXT_SHORTCUTS_PASSED")
 
+        let second = NoteDocument()
+        NSDocumentController.shared.addDocument(second)
+        defer { second.updateChangeCount(.changeCleared); second.close() }
+        second.makeWindowControllers()
+        let secondWindow = second.windowControllers[0].window!
+        secondWindow.makeKeyAndOrderFront(nil)
+        try await waitFor("Second editor") { secondWindow.isKeyWindow && secondWindow.firstResponder is InkCanvasView }
+        NSApp.sendEvent(toolKey("l", 37, windowNumber: secondWindow.windowNumber))
+        guard second.state.tool == .laser, doc.state.tool == .pen else {
+            throw Failure(message: "Laser shortcut routed to wrong document")
+        }
+        window.makeKeyAndOrderFront(nil)
+        try await waitFor("First editor restored", focused)
+        NSApp.sendEvent(toolKey("e", 14))
+        guard doc.state.tool == .eraser, second.state.tool == .laser else {
+            throw Failure(message: "Eraser shortcut routed to wrong document")
+        }
+        print("MULTIPLE_EDITOR_SHORTCUTS_PASSED")
     }
 }
 
@@ -1862,6 +2448,27 @@ extension AppSelfTest {
         try expect(otherConsultation.id != consultationCard.id,"Consultation template reused existing note")
         try await library.delete(otherConsultation)
         try await library.delete(consultationCard)
+        let workbook = folder.appendingPathComponent("문제집.pdf")
+        try writeWorkbook(to: workbook)
+        let originalPDF = try Data(contentsOf: workbook)
+        libraryController.present()
+        try await library.importPDF(at: workbook)
+        await library.waitForPreviews()
+        guard let pdfCard = library.cards.first(where: { $0.name == "문제집" }),
+              let preview = pdfCard.preview, let image = NSBitmapImageRep(data: preview),
+              let pixel = image.colorAt(x: 41, y: 62)?.usingColorSpace(.sRGB),
+              pixel.blueComponent - pixel.redComponent > 0.3,
+              let pdfNote = NSDocumentController.shared.document(for: pdfCard.url) as? NoteDocument,
+              pdfNote.state.note.pdf?.data == originalPDF, libraryController.window?.isVisible == false,
+              pdfCard.url.deletingLastPathComponent().path == library.directory.path else {
+            throw Failure(message: "Imported PDF did not open in its library folder with a first-page preview")
+        }
+        try await library.importPDF(at: workbook)
+        guard let secondPDF = library.cards.first(where: { $0.name == "문제집 2" }),
+              try Data(contentsOf: workbook) == originalPDF else { throw Failure(message: "Import overwrote a workbook") }
+        try await library.delete(secondPDF)
+        try await library.delete(pdfCard)
+        print("PDF_LIBRARY_TEST_PASSED")
         let duplicated = try await library.duplicate(card)
         let duplicatedContent = try NoteFile.decode(Data(contentsOf:duplicated))
         try expect(duplicatedContent == content,"Library duplicate changed content")

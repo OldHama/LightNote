@@ -99,7 +99,6 @@ final class InkScrollView: NSScrollView {
 final class InkCanvasView: NSView {
     private struct CachedStroke {
         let path: CGPath
-        let bounds: CGRect
         let points: [CGPoint]
     }
     let state: NoteState
@@ -121,19 +120,29 @@ final class InkCanvasView: NSView {
         activeLaser != nil && laserTraces.allSatisfy { $0.opacity == 1 && $0.releasedAt == nil }
     }
     var visibleLaserTraceCount: Int { laserTraces.count + (activeLaser == nil ? 0 : 1) }
+    private var strokeIndex: StrokeSpatialIndex
+    private var pdfDocument: CGPDFDocument?
+    private let pdfPages = NSCache<NSNumber, CGImage>()
     private var cache: [UUID: CachedStroke] = [:]
     private struct ShapeDraft {
         let kind: InkShapeKind
         let start: CGPoint
         var end: CGPoint
-        var constrained: Bool
+        var constrained = false
+        var grid: GridSnap?
         let color: InkColor
         let width: Double
         let id = UUID()
         let time = ProcessInfo.processInfo.systemUptime
+        var endpoints: (CGPoint, CGPoint) {
+            guard let grid else { return (start, end) }
+            if kind == .rectangle { return grid.rectangle(from: start, to: end, square: constrained) }
+            return grid.line(from: start, to: end)
+        }
         var stroke: InkStroke? {
-            InkStroke.shape(kind, from: start, to: end, constrained: constrained,
-                            color: color, width: width, id: id, time: time)
+            let (a, b) = endpoints
+            return InkStroke.shape(kind, from: a, to: b, constrained: constrained,
+                                   color: color, width: width, id: id, time: time)
         }
     }
     private struct ResizeDrag {
@@ -141,6 +150,7 @@ final class InkCanvasView: NSView {
         let anchor: CGPoint
         let corner: CGPoint
         var target: CGPoint
+        var displayed: CGRect
         var transform: CGAffineTransform {
             let sx = corner.x == source.midX ? 1 : abs(target.x-anchor.x)/source.width
             let sy = corner.y == source.midY ? 1 : abs(target.y-anchor.y)/source.height
@@ -164,7 +174,11 @@ final class InkCanvasView: NSView {
     private var pasteRepeatCount = 0
     private var selectedIDs = Set<UUID>()
     private var selectionContainsLocked: Bool {
-        state.note.strokes.contains { selectedIDs.contains($0.id) && $0.isLocked }
+        selectedIDs.contains(where: isLocked)
+    }
+    private func isLocked(_ id: UUID) -> Bool {
+        guard let entry = strokeIndex[id] else { return false }
+        return state.note.strokes[entry.offset].isLocked
     }
     private lazy var selectionLockButton: SelectionLockButton = {
         let button = SelectionLockButton(title:"",target:self,action:#selector(toggleSelectionLock))
@@ -177,21 +191,20 @@ final class InkCanvasView: NSView {
     @objc func toggleSelectionLock() {
         guard !selectedIDs.isEmpty else { return }
         finishStroke(reason:"selection-lock")
-        let allLocked = state.note.strokes.filter { selectedIDs.contains($0.id) }.allSatisfy(\.isLocked)
+        let allLocked = selectedIDs.allSatisfy(isLocked)
         state.document?.setLocked(ids:selectedIDs,locked:!allLocked)
         needsDisplay = true
     }
     private func updateSelectionLockButton() {
         let button = selectionLockButton
-        guard state.tool == .selection, marqueeStart == nil, let rect = selectionBounds else {
+        guard state.tool == .selection, marqueeStart == nil, let displayed = displayedSelectionBounds else {
             button.isHidden = true; return
         }
         if button.superview == nil { addSubview(button) }
         let scale = enclosingScrollView?.magnification ?? 1
-        let displayed = rect.applying(selectionTransform)
         let box = NSRect(x:displayed.midX-18/scale,y:displayed.maxY+6/scale,width:36/scale,height:26/scale)
         if button.frame != box { button.frame = box }
-        let allLocked = state.note.strokes.filter { selectedIDs.contains($0.id) }.allSatisfy(\.isLocked)
+        let allLocked = selectedIDs.allSatisfy(isLocked)
         button.isObjectLocked = allLocked
         button.toolTip = allLocked ? "잠금 해제" : "객체 잠금"
         button.setAccessibilityLabel(allLocked ? "선택 객체 잠금 해제" : "선택 객체 잠금")
@@ -199,21 +212,49 @@ final class InkCanvasView: NSView {
     }
     private var marqueeStart: CGPoint?
     private var marqueeRect: CGRect?
-    private var moveStart: CGPoint?
-    private var moveDelta = CGSize.zero
+    private struct SelectionMove {
+        let start: CGPoint
+        let source: CGRect
+        let gridSource: CGRect
+        let minimum: CGSize
+        var pointer: CGPoint
+        var delta = CGSize.zero
+        var viewport = CGRect.null
+        var alignment = MoveAlignment(targets: [])
+    }
+    private var moveDrag: SelectionMove?
+    private var lineGuides: [MoveAlignment.Guide] = []
+    private var rectangleHoverLocation: CGPoint?
+    var alignmentGuides: [MoveAlignment.Guide] { moveDrag?.alignment.guides ?? lineGuides }
     private var active: InkStroke?
     private var commandPreviousTool: InkTool?
     private var penIsStraight = false
+    private var penGrid: GridSnap?
+    private var paperGrid: GridSnap? {
+        GridSnap(paper: state.note.paperStyle, spacing: AppPreferences.shared.gridSpacing,
+                 scale: enclosingScrollView?.magnification ?? 1)
+    }
     var displayedStroke: InkStroke? {
         guard let active else { return nil }
-        return penIsStraight ? active.straightened() : active
+        guard penIsStraight else { return active }
+        var line = active.straightened()
+        if let grid = penGrid, line.samples.count == 2 {
+            let (a, b) = grid.line(from: line.samples[0].point, to: line.samples[1].point)
+            line.samples[0].x = a.x; line.samples[0].y = a.y
+            line.samples[1].x = b.x; line.samples[1].y = b.y
+        }
+        return line
     }
-    private func constrainPen(_ enabled: Bool) {
-        let next = active?.tool == "pen" && enabled
-        guard next != penIsStraight else { return }
-        let dirty = active?.bounds ?? .null
+    private func constrainPen(_ flags: NSEvent.ModifierFlags) {
+        let next = active?.tool == "pen" && flags.contains(.shift)
+        let grid = next && !flags.contains(.option) ? paperGrid : nil
+        guard next != penIsStraight || grid != penGrid else { return }
+        let old = displayedStroke?.bounds ?? .null
         penIsStraight = next
+        penGrid = grid
+        let dirty = old.union(displayedStroke?.bounds ?? .null)
         if !dirty.isNull { setNeedsDisplay(dirty) }
+        updateLineGuides()
     }
     private var erasingLast: CGPoint?
     private var erasedIDs = Set<UUID>()
@@ -230,7 +271,12 @@ final class InkCanvasView: NSView {
 
     init(state: NoteState) {
         self.state = state
+        strokeIndex = StrokeSpatialIndex(state.note.strokes)
         super.init(frame: CGRect(x: 0, y: 0, width: state.note.pageWidth, height: state.note.pageHeight))
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow,
+            .mouseEnteredAndExited, .mouseMoved], owner: self))
+        pdfPages.totalCostLimit = 144 * 1024 * 1024
+        pdfDocument = state.note.pdf.flatMap { PDFBackground.document($0.data) }
         expandWorkspaceToStoredInk()
         state.stickerSelection = { [weak self] in try self?.selectionSticker() }
         state.insertSticker = { [weak self] data in self?.insertSticker(data) ?? false }
@@ -239,7 +285,10 @@ final class InkCanvasView: NSView {
         state.copyInk = { [weak self] in self?.copySelection() }
         state.pasteInk = { [weak self] in self?.pasteSelection() }
         state.duplicateInk = { [weak self] in self?.duplicateSelection() }
-        state.refreshAppearance = { [weak self] in self?.needsDisplay = true }
+        state.refreshAppearance = { [weak self] in
+            self?.refreshRectangleHover()
+            self?.needsDisplay = true
+        }
         state.refreshCursor = { [weak self] in
             guard let self else { return }
             if self.state.tool != .selection {
@@ -248,29 +297,45 @@ final class InkCanvasView: NSView {
             }
             self.refreshToolCursor()
         }
-        state.invalidateStrokeCache = { [weak self] ids in
-            for id in ids { self?.cache.removeValue(forKey: id) }
-            self?.expandWorkspaceToStoredInk()
-        }
         state.finishInput = { [weak self] in self?.finishStroke(reason: "document-action") }
-        state.invalidate = { [weak self] rect in
-            guard let self else { return }
-            let ids = Set(self.state.note.strokes.map(\.id))
-            self.cache = self.cache.filter { ids.contains($0.key) }
-            self.imageCache = self.imageCache.filter { ids.contains($0.key) }
-            self.selectedIDs.formIntersection(ids)
-            self.state.hasSelection = !self.selectedIDs.isEmpty
-            if !self.selectedIDs.isEmpty { self.needsDisplay = true }
-            if let rect { self.setNeedsDisplay(rect) } else {
-                self.cache.removeAll()
-                self.expandWorkspaceToStoredInk()
-                (self.enclosingScrollView as? InkScrollView)?.ensureCanvasCoverage()
-                self.needsDisplay = true
-            }
+        state.invalidate = { [weak self] rect, delta in
+            self?.updateStrokes(delta, dirty: rect)
         }
         NotificationCenter.default.addObserver(self, selector: #selector(appResigned),
             name: NSApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(restoreDrawingResponder),
+            name: NSApplication.didBecomeActiveNotification, object: nil)
     }
+    private func updateStrokes(_ delta: RecoveryDelta?, dirty: CGRect?) {
+        if let delta {
+            for id in delta.removed {
+                cache[id] = nil
+                imageCache[id] = nil
+                selectedIDs.remove(id)
+            }
+            // New pen strokes already have a live path. Only replacements
+            // can make an existing path under the same ID stale.
+            for put in delta.puts where strokeIndex[put.stroke.id] != nil {
+                cache[put.stroke.id] = nil
+                imageCache[put.stroke.id] = nil
+            }
+            strokeIndex.apply(delta, strokes: state.note.strokes)
+        } else {
+            clearSelection()
+            strokeIndex = StrokeSpatialIndex(state.note.strokes)
+            pdfPages.removeAllObjects()
+            pdfDocument = state.note.pdf.flatMap { PDFBackground.document($0.data) }
+            cache.removeAll()
+            imageCache.removeAll()
+        }
+        let hasSelection = !selectedIDs.isEmpty
+        if state.hasSelection != hasSelection { state.hasSelection = hasSelection }
+        expandWorkspaceToStoredInk()
+        if let dirty, !hasSelection { setNeedsDisplay(dirty) }
+        else { needsDisplay = true }
+        if dirty == nil { (enclosingScrollView as? InkScrollView)?.ensureCanvasCoverage() }
+    }
+
     private func toolCursor() -> NSCursor {
         if [.selection, .laser, .ellipse, .rectangle, .arrow, .freeArrow].contains(state.tool) { return .crosshair }
         guard state.tool == .eraser else { return .arrow }
@@ -302,10 +367,36 @@ final class InkCanvasView: NSView {
     }
     private func refreshToolCursor() {
         window?.invalidateCursorRects(for: self)
-        if let window, window.isKeyWindow,
+        if let window, (window as? NoteEditorWindow)?.hasDrawingFocus ?? window.isKeyWindow,
            visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) {
             toolCursor().set()
+            if state.tool == .rectangle, !inputInProgress {
+                rectangleHoverLocation = window.mouseLocationOutsideOfEventStream
+                refreshRectangleHover()
+            }
         }
+    }
+
+    // Preview the same paper coordinate used at contact without requesting focus.
+    private func refreshRectangleHover(flags: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
+        guard let location = rectangleHoverLocation, !inputInProgress else { return }
+        let point = convert(location, from: nil)
+        guard state.tool == .rectangle, visibleRect.contains(point), let grid = paperGrid,
+              !flags.contains(.option) else { clearLineGuides(); return }
+        let corner = grid.snap(point)
+        showGridGuides(grid, at: (corner, corner))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard state.tool == .rectangle, !inputInProgress else { return }
+        rectangleHoverLocation = event.locationInWindow
+        refreshRectangleHover(flags: event.modifierFlags)
+    }
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseExited(with event: NSEvent) {
+        guard rectangleHoverLocation != nil else { return }
+        rectangleHoverLocation = nil
+        clearLineGuides()
     }
 
     /// The viewport is always writable; enlarging the workspace never scales stored ink.
@@ -316,40 +407,70 @@ final class InkCanvasView: NSView {
         updateVisiblePage()
     }
     func updateVisiblePage() {
+        if rectangleHoverLocation != nil { refreshRectangleHover() }
         let count = max(1, Int(ceil(frame.height / state.note.pageHeight)))
         let current = min(count, max(1, Int(max(0, visibleRect.minY + 1) / state.note.pageHeight) + 1))
         if state.workspacePageCount != count { state.workspacePageCount = count }
         if state.visiblePage != current { state.visiblePage = current }
     }
     private func expandWorkspaceToStoredInk() {
-        var extent = CGRect.null
-        for stroke in state.note.strokes { extent = extent.union(stroke.bounds) }
+        let extent = strokeIndex.extent
+        let pageFloor = CGFloat(state.note.pdf?.sizes.count ?? 1) * state.note.pageHeight
         expandWorkspace(to: NSSize(width:max(state.note.pageWidth, extent.isNull ? 0 : extent.maxX+24),
-                                  height:max(state.note.pageHeight, extent.isNull ? 0 : extent.maxY)))
+                                  height:max(pageFloor, extent.isNull ? 0 : extent.maxY)))
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     @objc private func appResigned() {
         focusRequest = nil
         finishStroke(reason: "app-inactive")
+        updateCommandSelection(false)
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if let window { NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window) }
+        focusRequest = nil
+        if let window {
+            if let editor = window as? NoteEditorWindow, editor.drawingCanvas === self {
+                editor.drawingCanvas = nil
+            }
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didEndSheetNotification, object: window)
+        }
         finishStroke(reason: "window-change")
         super.viewWillMove(toWindow: newWindow)
         if let newWindow {
             NotificationCenter.default.addObserver(self, selector: #selector(windowResigned),
                 name: NSWindow.didResignKeyNotification, object: newWindow)
+            NotificationCenter.default.addObserver(self, selector: #selector(restoreDrawingResponder),
+                name: NSWindow.didBecomeKeyNotification, object: newWindow)
+            NotificationCenter.default.addObserver(self, selector: #selector(sheetEnded),
+                name: NSWindow.didEndSheetNotification, object: newWindow)
         }
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let editor = window as? NoteEditorWindow else { return }
+        editor.drawingCanvas = self
+        editor.acceptsMouseMovedEvents = true
+        editor.initialFirstResponder = self
+        restoreDrawingResponder()
+    }
+    @objc private func sheetEnded() {
+        // SwiftUI restores its own responder as the sheet finishes detaching.
+        DispatchQueue.main.async { [weak self] in self?.restoreDrawingResponder() }
     }
     @objc private func windowResigned() {
         focusRequest = nil
         finishStroke(reason: "window-inactive")
         updateCommandSelection(false)
     }
+    func drawingPanelResigned() {
+        focusRequest = nil
+        updateCommandSelection(false)
+    }
     private var inputInProgress: Bool {
         active != nil || shapeDraft != nil || activeLaser != nil || erasingLast != nil ||
-        marqueeStart != nil || moveStart != nil || resizeDrag != nil || rotationDrag != nil
+        marqueeStart != nil || moveDrag != nil || resizeDrag != nil || rotationDrag != nil
     }
     private func updateCommandSelection(_ held: Bool, completed: Bool = false) {
         guard !inputInProgress else { return }
@@ -376,40 +497,77 @@ final class InkCanvasView: NSView {
     }
 
     private var focusRequest: UUID?
+    var awaitingDrawingFocus: Bool { focusRequest != nil }
 
-    private func focusForDrawing() {
+    // AppKit can restore the hosting view after mouseDown, in either activation order.
+    // Finish the pending handoff before the next key, even for a very short stroke.
+    @objc private func restoreDrawingResponder() {
+        guard NSApp.isActive, let window = window as? NoteEditorWindow,
+              window.drawingCanvas === self, window.isKeyWindow,
+              window.firstResponder !== self, canRestoreFocus(in: window) else { return }
+        window.makeFirstResponder(self)
+    }
+
+    private func canRestoreFocus(in window: NSWindow) -> Bool {
+        window.isVisible && !window.isMiniaturized && !isHiddenOrHasHiddenAncestor
+            && window.attachedSheet == nil && NSApp.modalWindow == nil
+            && !(window.firstResponder is NSText) && !(window.firstResponder is NSTextField)
+    }
+
+    private func ownsKeyboard(in window: NSWindow) -> Bool {
+        NSApp.isActive && ((window as? NoteEditorWindow)?.hasDrawingFocus ?? window.isKeyWindow)
+            && window.firstResponder === self
+    }
+
+    private func focusForDrawing(starting: Bool = false) {
         guard let window, window.attachedSheet == nil, NSApp.modalWindow == nil else { return }
-        if NSApp.isActive, window.isKeyWindow, window.firstResponder === self {
-            focusRequest = nil
+        // A stream of drag or tablet events must not replace the pending retries.
+        if focusRequest != nil {
+            if window.firstResponder !== self, canRestoreFocus(in: window) {
+                window.makeFirstResponder(self)
+            }
             return
         }
-        // A stream of drag or tablet events must not replace the pending retries.
-        guard focusRequest == nil else { return }
+        // A document can be locally key while another process still has input.
+        // Verify the process on contact and avoid a workspace query per drag.
+        let front = starting ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil
+        if starting, front == getpid(), window.isKeyWindow {
+            (window as? NoteEditorWindow)?.recoverDrawingFocus()
+        }
+        if ownsKeyboard(in: window), !starting || front == getpid() { return }
         let request = UUID()
         focusRequest = request
-        let sourcePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        acquireDrawingFocus(in: window)
+        let sourcePID = front ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        acquireDrawingFocus(in: window, front: sourcePID)
 
         let delays = [0.0, 0.05, 0.12, 0.25, 0.5, 0.8]
         for (index, delay) in delays.enumerated() {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak window] in
                 guard let self, self.focusRequest == request else { return }
-                guard let window, self.window === window, window.isVisible,
-                      window.attachedSheet == nil, NSApp.modalWindow == nil,
-                      !(window.firstResponder is NSText), !(window.firstResponder is NSTextField) else {
+                guard let window, self.window === window, self.canRestoreFocus(in: window) else {
                     self.focusRequest = nil
                     return
                 }
-                let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                guard (front == sourcePID || front == ProcessInfo.processInfo.processIdentifier),
-                      NSApp.keyWindow == nil || NSApp.keyWindow === window || !NSApp.isActive else {
+                // The workspace can briefly have no frontmost application mid-switch.
+                // Wait for the next check without activating over another user choice.
+                guard let front = NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+                    if index == delays.count - 1 { self.focusRequest = nil }
+                    return
+                }
+                guard front == sourcePID || front == getpid(),
+                      NSApp.keyWindow == nil || NSApp.keyWindow === window else {
                     self.focusRequest = nil
                     return
                 }
-                if !NSApp.isActive || !window.isKeyWindow || window.firstResponder !== self {
-                    self.acquireDrawingFocus(in: window)
+                if front != getpid() || !self.ownsKeyboard(in: window) {
+                    self.acquireDrawingFocus(in: window, front: front, retry: true)
+                    if front != getpid(), delay == 0.05, window.occlusionState.contains(.visible) {
+                        self.requestWorkspaceActivation(from: front)
+                    } else if front == getpid(), !window.isKeyWindow {
+                        (window as? NoteEditorWindow)?.recoverDrawingFocus()
+                    }
                 }
-                if (NSApp.isActive && window.isKeyWindow && window.firstResponder === self)
+                if (front == getpid() && self.ownsKeyboard(in: window))
                     || index == delays.count - 1 {
                     self.focusRequest = nil
                 }
@@ -417,23 +575,43 @@ final class InkCanvasView: NSView {
         }
     }
 
-    private func acquireDrawingFocus(in window: NSWindow) {
-        if !NSApp.isActive { NSApp.activate() }
-        window.makeKeyAndOrderFront(nil)
-        window.makeMain()
-        window.makeFirstResponder(self)
+    // Sidecar can deliver a complete stroke without a system click. If normal
+    // activation did not move the foreground, ask Launch Services once to
+    // activate this running copy, never another build or a different document.
+    private func requestWorkspaceActivation(from source: pid_t) {
+        let current = NSRunningApplication.current
+        guard let url = current.bundleURL, let id = current.bundleIdentifier,
+              NSRunningApplication.runningApplications(withBundleIdentifier: id).count == 1,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == source else { return }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        config.createsNewApplicationInstance = false
+        config.allowsRunningApplicationSubstitution = false
+        config.addsToRecentItems = false
+        config.promptsUserIfNeeded = false
+        NSWorkspace.shared.openApplication(at: url, configuration: config, completionHandler: nil)
+    }
+
+    private func acquireDrawingFocus(in window: NSWindow, front: pid_t?, retry: Bool = false) {
+        if !NSApp.isActive || front != getpid() {
+            if retry { NSRunningApplication.current.activate(options: []) }
+            else { NSApp.activate() }
+        }
+        if !window.isKeyWindow { window.makeKeyAndOrderFront(nil) }
+        if !window.isMainWindow { window.makeMain() }
+        if window.firstResponder !== self { window.makeFirstResponder(self) }
     }
 
     override func mouseDown(with event: NSEvent) {
         guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
-        focusForDrawing()
+        focusForDrawing(starting: true)
         finishStroke(reason: "new-down")
         updateCommandSelection(event.modifierFlags.contains(.command))
         if state.tool == .ellipse || state.tool == .rectangle || state.tool == .arrow {
             let point = convert(event.locationInWindow, from: nil)
             shapeDraft = ShapeDraft(kind: state.tool == .ellipse ? .ellipse : (state.tool == .arrow ? .arrow : .rectangle),
-                start: point, end: point, constrained: event.modifierFlags.contains(.command),
-                color: state.color, width: state.width)
+                start: point, end: point, color: state.color, width: state.width)
+            updateShape(to: point, flags: event.modifierFlags)
             return
         }
         if state.tool == .laser {
@@ -459,16 +637,38 @@ final class InkCanvasView: NSView {
                 rotationDrag = RotationDrag(bounds:rect,startAngle:atan2(point.y-rect.midY,point.x-rect.midX))
                 return
             }
-            if !selectionContainsLocked, let rect = selectionBounds, let corner = resizeHandles(rect).sorted { hypot($0.x-point.x,$0.y-point.y) < hypot($1.x-point.x,$1.y-point.y) }.first(where: {
+            if !selectionContainsLocked, let rect = selectionBounds, let corner = resizeHandles(rect).sorted(by: {
+                hypot($0.x-point.x,$0.y-point.y) < hypot($1.x-point.x,$1.y-point.y)
+            }).first(where: {
                 abs($0.x-point.x) <= handleRadius && abs($0.y-point.y) <= handleRadius &&
                 hypot($0.x-point.x, $0.y-point.y) < hypot(rect.midX-point.x, rect.midY-point.y)
             }) {
                 let anchor = CGPoint(x: 2*rect.midX-corner.x, y: 2*rect.midY-corner.y)
-                resizeDrag = ResizeDrag(source: rect, anchor: anchor, corner: corner, target: corner)
+                resizeDrag = ResizeDrag(source: rect, anchor: anchor, corner: corner, target: corner, displayed: rect)
             } else if let rect = selectionBounds, rect.contains(point) {
                 guard !selectionContainsLocked else { return }
-                moveStart = point
-                moveDelta = .zero
+                let strokes = state.note.strokes
+                var source = CGRect.null, gridSource = CGRect.null
+                for id in selectedIDs {
+                    guard let entry = strokeIndex[id] else { continue }
+                    let stroke = strokes[entry.offset]
+                    let padding = stroke.redrawPadding
+                    let visible = entry.bounds.insetBy(dx: padding, dy: padding)
+                    source = source.union(visible)
+                    // Match the same centerline and arrow tip used when drawing on the grid.
+                    if stroke.tool == "arrow", stroke.samples.count >= 2 {
+                        let a = stroke.samples[0].point, b = stroke.samples[1].point
+                        gridSource = gridSource.union(CGRect(x: min(a.x, b.x), y: min(a.y, b.y),
+                            width: abs(b.x-a.x), height: abs(b.y-a.y)))
+                    } else {
+                        let width = stroke.tool == "image" ? 0 : stroke.width
+                        gridSource = gridSource.union(CGRect(x: visible.minX + width/2, y: visible.minY + width/2,
+                            width: max(0, visible.width-width), height: max(0, visible.height-width)))
+                    }
+                }
+                let ink = selectedInkBounds
+                moveDrag = SelectionMove(start: point, source: source, gridSource: gridSource,
+                    minimum: CGSize(width: -ink.minX, height: -ink.minY), pointer: point)
             } else {
                 clearSelection()
                 marqueeStart = point
@@ -492,7 +692,7 @@ final class InkCanvasView: NSView {
         if inputInProgress { focusForDrawing() }
         if shapeDraft != nil { updateShape(with: event); return }
         if activeLaser != nil { appendLaser(event); return }
-        if marqueeStart != nil || moveStart != nil || resizeDrag != nil || rotationDrag != nil { updateSelection(with: event); return }
+        if marqueeStart != nil || moveDrag != nil || resizeDrag != nil || rotationDrag != nil { updateSelection(with: event); return }
         if erasingLast != nil { erase(with: event); return }
         guard active != nil else { return } // Never bridge a disconnected input session.
         append(event)
@@ -510,7 +710,7 @@ final class InkCanvasView: NSView {
             finishLaser()
             return
         }
-        if marqueeStart != nil || moveStart != nil || resizeDrag != nil || rotationDrag != nil {
+        if marqueeStart != nil || moveDrag != nil || resizeDrag != nil || rotationDrag != nil {
             updateSelection(with: event)
             finishStroke(reason: "selection-up")
             return
@@ -524,17 +724,21 @@ final class InkCanvasView: NSView {
         // A tablet release can carry a hover position after the tip left the glass.
         // End at the last contact sample; ordinary mouse releases keep their endpoint.
         if !tabletContactSeen { append(event) }
-        else { constrainPen(event.modifierFlags.contains(.shift)) }
+        else { constrainPen(event.modifierFlags) }
         finishStroke(reason: "up")
     }
     override func tabletPoint(with event: NSEvent) {
         // AppKit may deliver independent tablet-point events between mouse events.
+        if event.pressure == 0, !inputInProgress, state.tool == .rectangle {
+            mouseMoved(with: event)
+            return
+        }
         if event.pressure > 0, inputInProgress || visibleRect.contains(convert(event.locationInWindow, from: nil)) {
-            focusForDrawing()
+            focusForDrawing(starting: !inputInProgress)
         }
         if shapeDraft != nil { updateShape(with: event); return }
         if activeLaser != nil { appendLaser(event); return }
-        if marqueeStart != nil || moveStart != nil || resizeDrag != nil || rotationDrag != nil { updateSelection(with: event); return }
+        if marqueeStart != nil || moveDrag != nil || resizeDrag != nil || rotationDrag != nil { updateSelection(with: event); return }
         if erasingLast != nil { erase(with: event); return }
         guard active != nil else { return }
         append(event)
@@ -546,7 +750,7 @@ final class InkCanvasView: NSView {
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = convert(event.locationInWindow,from:nil)
         guard state.tool == .selection, !selectedIDs.isEmpty,
-              let rect = selectionBounds?.applying(selectionTransform), rect.contains(point) else { return nil }
+              let rect = displayedSelectionBounds, rect.contains(point) else { return nil }
         focusForDrawing()
         finishStroke(reason:"selection-context-menu")
         let menu = NSMenu()
@@ -779,15 +983,22 @@ final class InkCanvasView: NSView {
     }
 
     private var selectionTransform: CGAffineTransform {
-        rotationDrag?.transform ?? resizeDrag?.transform ?? CGAffineTransform(translationX: moveDelta.width, y: moveDelta.height)
+        let delta = moveDrag?.delta ?? .zero
+        return rotationDrag?.transform ?? resizeDrag?.transform ?? CGAffineTransform(translationX: delta.width, y: delta.height)
     }
     private func updateShape(with event: NSEvent) {
-        guard shapeDraft != nil else { return }
         let point = convert(event.locationInWindow, from: nil)
         guard point.x.isFinite, point.y.isFinite else { return }
+        updateShape(to: point, flags: event.modifierFlags)
+    }
+    private func updateShape(to point: CGPoint, flags: NSEvent.ModifierFlags) {
         let old = shapeDraft?.stroke?.bounds ?? .null
         shapeDraft?.end = point
-        shapeDraft?.constrained = event.modifierFlags.contains(.command)
+        shapeDraft?.constrained = flags.contains(.command)
+        if shapeDraft?.kind == .arrow || shapeDraft?.kind == .rectangle {
+            shapeDraft?.grid = flags.contains(.option) ? nil : paperGrid
+            updateLineGuides()
+        }
         let rect = shapeDraft?.stroke?.bounds ?? .null
         if !rect.isNull {
             expandWorkspace(to: NSSize(width: rect.maxX+24, height: rect.maxY+24))
@@ -796,12 +1007,15 @@ final class InkCanvasView: NSView {
     }
     override func flagsChanged(with event: NSEvent) {
         updateCommandSelection(event.modifierFlags.contains(.command))
-        constrainPen(event.modifierFlags.contains(.shift))
-        if shapeDraft != nil {
-            let old = shapeDraft?.stroke?.bounds ?? .null
-            shapeDraft?.constrained = event.modifierFlags.contains(.command)
-            let rect = shapeDraft?.stroke?.bounds ?? .null
-            if !old.union(rect).isNull { setNeedsDisplay(old.union(rect)) }
+        if let pointer = moveDrag?.pointer {
+            updateMove(to: pointer, bypass: event.modifierFlags.contains(.option))
+            updateSelectionLockButton()
+        }
+        constrainPen(event.modifierFlags)
+        if let point = shapeDraft?.end {
+            updateShape(to: point, flags: event.modifierFlags)
+        } else if rectangleHoverLocation != nil {
+            refreshRectangleHover(flags: event.modifierFlags)
         }
         super.flagsChanged(with: event)
     }
@@ -916,23 +1130,63 @@ final class InkCanvasView: NSView {
         context.restoreGState()
     }
 
-    private var selectionBounds: CGRect? {
-        let rect = state.note.strokes.filter { selectedIDs.contains($0.id) }
-            .reduce(CGRect.null) { $0.union($1.bounds) }
+    private var selectedInkBounds: CGRect {
+        selectedIDs.reduce(CGRect.null) { $0.union(strokeIndex[$1]?.bounds ?? .null) }
+    }
+    private var displayedSelectionBounds: CGRect? {
+        resizeDrag?.displayed ?? selectionBounds?.applying(selectionTransform)
+    }
+    private var selectionBounds: CGRect? { selectionFrame(around: selectedInkBounds) }
+    private func selectionFrame(around rect: CGRect) -> CGRect? {
         guard !rect.isNull else { return nil }
         let margin = 5 / (enclosingScrollView?.magnification ?? 1)
         return rect.insetBy(dx: -margin, dy: -margin)
     }
     private func clearSelection() {
         if let rect = selectionBounds {
-            setNeedsDisplay(rotationHandle(in:rect).insetBy(dx:-2,dy:-2))
-            setNeedsDisplay(rect.union(rect.applying(selectionTransform))
-                .insetBy(dx: -handleRadius*2, dy: -handleRadius*2))
+            setNeedsDisplay(rect.union(resizeDrag?.displayed ?? rect.applying(selectionTransform))
+                .insetBy(dx: -handleRadius*6, dy: -handleRadius*6))
         }
         if let rect = marqueeRect { setNeedsDisplay(rect.insetBy(dx: -3, dy: -3)) }
         selectedIDs.removeAll()
         state.hasSelection = false
-        marqueeStart = nil; marqueeRect = nil; moveStart = nil; moveDelta = .zero; resizeDrag = nil; rotationDrag = nil
+        invalidateGuides(alignmentGuides)
+        marqueeStart = nil; marqueeRect = nil; moveDrag = nil; resizeDrag = nil; rotationDrag = nil
+    }
+
+    private func updateMove(to point: CGPoint, bypass: Bool) {
+        guard var move = moveDrag, let rect = selectionBounds else { return }
+        if point == move.start && move.pointer == move.start { return }
+        let old = rect.offsetBy(dx: move.delta.width, dy: move.delta.height)
+        let viewport = visibleRect
+        if !bypass && move.viewport != viewport {
+            // Build only for this viewport, once per drag unless the document scrolls.
+            // Locked objects are useful references but cannot themselves be dragged.
+            let strokes = state.note.strokes
+            let targets = strokeIndex.offsets(in: viewport).compactMap { offset -> CGRect? in
+                let stroke = strokes[offset]
+                guard !selectedIDs.contains(stroke.id), let entry = strokeIndex[stroke.id] else { return nil }
+                let padding = stroke.redrawPadding
+                return entry.bounds.insetBy(dx: padding, dy: padding)
+            }
+            move.viewport = viewport
+            move.alignment = MoveAlignment(targets: targets)
+        }
+        move.pointer = point
+        let proposed = CGSize(width: point.x - move.start.x, height: point.y - move.start.y)
+        move.delta = move.alignment.offset(for: move.source, proposed: proposed, minimum: move.minimum,
+            scale: enclosingScrollView?.magnification ?? 1, bypass: bypass, grid: paperGrid,
+            gridSource: move.gridSource)
+        if alignmentGuides != move.alignment.guides {
+            invalidateGuides(alignmentGuides)
+            invalidateGuides(move.alignment.guides)
+        }
+        moveDrag = move
+        let updated = rect.offsetBy(dx: move.delta.width, dy: move.delta.height)
+        guard old != updated else { return }
+        let padding = handleRadius * 6
+        expandWorkspace(to: NSSize(width: updated.maxX + 24, height: updated.maxY + 24))
+        setNeedsDisplay(old.union(updated).insetBy(dx: -padding, dy: -padding))
     }
     private func updateSelection(with event: NSEvent) {
         defer { updateSelectionLockButton() }
@@ -955,7 +1209,7 @@ final class InkCanvasView: NSView {
             expandWorkspace(to:NSSize(width:updated.maxX+24,height:updated.maxY+24))
             setNeedsDisplay(old.union(updated).insetBy(dx:-padding,dy:-padding))
         } else if var resize = resizeDrag {
-            let old = resize.source.applying(resize.transform)
+            let old = resize.displayed
             let minimum = 12 / (enclosingScrollView?.magnification ?? 1)
             resize.target = CGPoint(
                 x: resize.corner.x < resize.anchor.x ? min(point.x, resize.anchor.x-minimum) : max(point.x, resize.anchor.x+minimum),
@@ -974,8 +1228,15 @@ final class InkCanvasView: NSView {
                 if !changesX { resize.target.x = resize.corner.x }
                 if !changesY { resize.target.y = resize.corner.y }
             }
+            let transform = resize.transform
+            let strokes = state.note.strokes
+            let bounds = selectedIDs.reduce(CGRect.null) { box, id in
+                guard let entry = strokeIndex[id] else { return box }
+                return box.union(strokes[entry.offset].resizedBounds(entry.bounds, using: transform))
+            }
+            guard let updated = selectionFrame(around: bounds) else { return }
+            resize.displayed = updated
             resizeDrag = resize
-            let updated = resize.source.applying(resize.transform)
             expandWorkspace(to: NSSize(width: updated.maxX+24, height: updated.maxY+24))
             setNeedsDisplay(old.union(updated).insetBy(dx: -padding, dy: -padding))
         } else if let start = marqueeStart {
@@ -984,16 +1245,8 @@ final class InkCanvasView: NSView {
                               width: abs(point.x-start.x), height: abs(point.y-start.y))
             marqueeRect = rect
             setNeedsDisplay(old.union(rect).insetBy(dx: -padding, dy: -padding))
-        } else if let start = moveStart, let rect = selectionBounds {
-            let old = rect.offsetBy(dx: moveDelta.width, dy: moveDelta.height)
-            // Keep strokes reachable at the top and left workspace edges.
-            let ink = state.note.strokes.filter { selectedIDs.contains($0.id) }
-                .reduce(CGRect.null) { $0.union($1.bounds) }
-            moveDelta = CGSize(width: max(-ink.minX, point.x-start.x),
-                               height: max(-ink.minY, point.y-start.y))
-            let updated = rect.offsetBy(dx: moveDelta.width, dy: moveDelta.height)
-            expandWorkspace(to: NSSize(width: updated.maxX + 24, height: updated.maxY + 24))
-            setNeedsDisplay(old.union(updated).insetBy(dx: -padding, dy: -padding))
+        } else if moveDrag != nil {
+            updateMove(to: point, bypass: event.modifierFlags.contains(.option))
         }
     }
     private func finishSelection() {
@@ -1009,8 +1262,8 @@ final class InkCanvasView: NSView {
             }
         }
         if let rect = marqueeRect, marqueeStart != nil {
-            let candidates = state.note.strokes.filter { stroke in
-                guard stroke.bounds.intersects(rect) else { return false }
+            let strokes = state.note.strokes
+            let candidates = strokeIndex.offsets(in: rect).map { strokes[$0] }.filter { stroke in
                 if stroke.tool == "image" { return true }
                 let points = cache[stroke.id]?.points ?? InkPathBuilder.make(stroke: stroke).points
                 if points.contains(where: { rect.contains($0) }) { return true }
@@ -1027,10 +1280,10 @@ final class InkCanvasView: NSView {
             setNeedsDisplay(rect.insetBy(dx: -10, dy: -10))
             if let selectionBounds { setNeedsDisplay(selectionBounds.insetBy(dx: -handleRadius*6, dy: -handleRadius*6)) }
         }
-        if moveStart != nil {
-            let delta = moveDelta
-            moveStart = nil; moveDelta = .zero
-            state.document?.moveStrokes(ids: selectedIDs, by: delta)
+        if let move = moveDrag {
+            invalidateGuides(alignmentGuides)
+            moveDrag = nil
+            state.document?.moveStrokes(ids: selectedIDs, by: move.delta)
         }
     }
 
@@ -1050,10 +1303,11 @@ final class InkCanvasView: NSView {
         diagnosticEvents += 1
         if tablet { diagnosticTabletEvents += 1 }
         let oldLine = penIsStraight ? (displayedStroke?.bounds ?? .null) : .null
-        constrainPen(event.modifierFlags.contains(.shift))
+        constrainPen(event.modifierFlags)
         let previousHead = active?.freeArrowHeadBounds ?? .null
         let previous = active?.samples.last?.point
         active?.samples.append(sample)
+        if penGrid != nil { updateLineGuides() }
         if point.x >= bounds.maxX || point.y + (active?.width ?? 1)/2 >= bounds.maxY {
             expandWorkspace(to: NSSize(width: point.x + 128, height: point.y + 128))
         }
@@ -1080,8 +1334,10 @@ final class InkCanvasView: NSView {
         let sweep = CGRect(x: min(previous.x, point.x), y: min(previous.y, point.y),
                            width: abs(point.x - previous.x), height: abs(point.y - previous.y))
             .insetBy(dx: -NoteState.eraserRadius, dy: -NoteState.eraserRadius)
-        for stroke in state.note.strokes where !erasedIDs.contains(stroke.id) && !stroke.isLocked {
-            if let cached = cache[stroke.id], !cached.bounds.intersects(sweep) { continue }
+        let strokes = state.note.strokes
+        for offset in strokeIndex.offsets(in: sweep) {
+            let stroke = strokes[offset]
+            guard !erasedIDs.contains(stroke.id), !stroke.isLocked else { continue }
             if stroke.intersectsEraser(from: previous, to: point, radius: NoteState.eraserRadius, polyline: cache[stroke.id]?.points) {
                 erasedIDs.insert(stroke.id)
                 setNeedsDisplay(stroke.bounds)
@@ -1090,6 +1346,8 @@ final class InkCanvasView: NSView {
         erasingLast = point
     }
     func finishStroke(reason: String) {
+        rectangleHoverLocation = nil
+        clearLineGuides()
         // Only an actual mouse release (or replacement down event) starts laser fading.
         if reason == "new-down" { finishLaser() }
         if let draft = shapeDraft {
@@ -1103,16 +1361,20 @@ final class InkCanvasView: NSView {
             erasedIDs.removeAll()
             state.document?.eraseStrokes(ids: ids)
         }
-        guard let stroke = displayedStroke, !stroke.samples.isEmpty else { penIsStraight = false; return }
+        guard let stroke = displayedStroke, !stroke.samples.isEmpty else {
+            penIsStraight = false; penGrid = nil
+            return
+        }
         let wasStraight = penIsStraight
         active = nil
         penIsStraight = false
+        penGrid = nil
         liveInk.finish()
         if wasStraight || stroke.tool == "freeArrow" {
             let geometry = InkPathBuilder.make(stroke: stroke)
-            cache[stroke.id] = CachedStroke(path: geometry.path.copy()!, bounds: stroke.bounds, points: geometry.points)
+            cache[stroke.id] = CachedStroke(path: geometry.path.copy()!, points: geometry.points)
         } else {
-            cache[stroke.id] = CachedStroke(path: liveInk.path.copy()!, bounds: stroke.bounds, points: liveInk.points)
+            cache[stroke.id] = CachedStroke(path: liveInk.path.copy()!, points: liveInk.points)
         }
         state.document?.append(stroke)
         log.debug("Stroke samples=\(stroke.samples.count) events=\(self.diagnosticEvents) tablet=\(self.diagnosticTabletEvents) finish=\(reason, privacy: .public)")
@@ -1151,6 +1413,8 @@ final class InkCanvasView: NSView {
             if event.keyCode == 53 {
                 if let rect = shapeDraft?.stroke?.bounds { setNeedsDisplay(rect) }
                 shapeDraft = nil
+                rectangleHoverLocation = nil
+                clearLineGuides()
                 clearSelection()
                 return
             }
@@ -1170,20 +1434,27 @@ final class InkCanvasView: NSView {
             : NSColor.white.cgColor
         context.setFillColor(paperColor)
         context.fill(dirtyRect)
+        drawPDF(in: dirtyRect, context: context)
         if state.note.paperStyle == .grid {
             drawGrid(in: dirtyRect, context: context)
         }
         drawPageBoundaries(in:dirtyRect,context:context)
         context.setAllowsAntialiasing(true)
         context.setShouldAntialias(true)
-        for stroke in state.note.strokes where !erasedIDs.contains(stroke.id) {
+        let strokes = state.note.strokes
+        let preview = selectionTransform
+        for offset in strokeIndex.offsets(in: dirtyRect, selected: selectedIDs, transform: preview,
+                                          resizing: resizeDrag == nil ? nil : strokes) {
+            var stroke = strokes[offset]
+            guard !erasedIDs.contains(stroke.id) else { continue }
+            var transform = selectedIDs.contains(stroke.id) ? preview : .identity
             if stroke.tool == "image" {
                 let image: NSImage?
                 if let cached = imageCache[stroke.id] { image = cached }
                 else { image = stroke.imagePNG.flatMap(NSImage.init(data:)); imageCache[stroke.id] = image }
                 if let image {
                     context.saveGState()
-                    if selectedIDs.contains(stroke.id) { context.concatenate(selectionTransform) }
+                    if !transform.isIdentity { context.concatenate(transform) }
                     let rect = stroke.orientImage(in:context)
                     image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
                     context.restoreGState()
@@ -1194,14 +1465,14 @@ final class InkCanvasView: NSView {
             if let existing = cache[stroke.id] { cached = existing }
             else {
                 let geometry = InkPathBuilder.make(stroke: stroke)
-                cached = CachedStroke(path: geometry.path.copy()!, bounds: stroke.bounds, points: geometry.points)
+                cached = CachedStroke(path: geometry.path.copy()!, points: geometry.points)
                 cache[stroke.id] = cached
             }
-            var transform = selectedIDs.contains(stroke.id) ? selectionTransform : .identity
-            if cached.bounds.applying(transform).intersects(dirtyRect) {
-                let path = transform.isIdentity ? cached.path : (cached.path.copy(using: &transform) ?? cached.path)
-                render(stroke, path: path, in: context)
+            let path = transform.isIdentity ? cached.path : (cached.path.copy(using: &transform) ?? cached.path)
+            if resizeDrag != nil, !transform.isIdentity {
+                stroke.width = stroke.resizedWidth(using: transform)
             }
+            render(stroke, path: path, in: context)
         }
         if let shape = shapeDraft?.stroke {
             let geometry = InkPathBuilder.make(stroke: shape)
@@ -1219,8 +1490,9 @@ final class InkCanvasView: NSView {
                 context.strokePath()
             }
         }
+        drawAlignmentGuides(in: context)
         if state.tool == .selection,
-           let rect = marqueeRect ?? selectionBounds?.applying(selectionTransform) {
+           let rect = marqueeRect ?? displayedSelectionBounds {
             let scale = enclosingScrollView?.magnification ?? 1
             context.saveGState()
             context.setFillColor(NSColor.controlAccentColor.withAlphaComponent(0.07).cgColor)
@@ -1257,6 +1529,82 @@ final class InkCanvasView: NSView {
         }
         drawLaser(in:context,dirtyRect:dirtyRect)
     }
+
+    private func clearLineGuides() {
+        guard !lineGuides.isEmpty else { return }
+        invalidateGuides(lineGuides)
+        lineGuides.removeAll(keepingCapacity: true)
+    }
+
+    private func updateLineGuides() {
+        let grid: GridSnap
+        let endpoints: (CGPoint, CGPoint)
+        if let draft = shapeDraft, let snap = draft.grid {
+            grid = snap
+            endpoints = draft.endpoints
+        } else if let snap = penGrid, let first = active?.samples.first, let last = active?.samples.last {
+            grid = snap
+            endpoints = snap.line(from: first.point, to: last.point)
+        } else {
+            clearLineGuides()
+            return
+        }
+        showGridGuides(grid, at: endpoints)
+    }
+
+    /// Short marks on the aligned axes form a cross at a snapped intersection.
+    /// Hover and drag indicators are never part of the saved stroke.
+    private func showGridGuides(_ grid: GridSnap, at endpoints: (CGPoint, CGPoint)) {
+        var guides: [MoveAlignment.Guide] = []
+        let half = 2 / (enclosingScrollView?.magnification ?? 1)
+        func mark(_ p: CGPoint) {
+            if grid.coordinate(p.x) == p.x {
+                guides.append(.init(start: CGPoint(x: p.x, y: p.y-half), end: CGPoint(x: p.x, y: p.y+half)))
+            }
+            if grid.coordinate(p.y) == p.y {
+                guides.append(.init(start: CGPoint(x: p.x-half, y: p.y), end: CGPoint(x: p.x+half, y: p.y)))
+            }
+        }
+        mark(endpoints.0)
+        if endpoints.0 != endpoints.1 { mark(endpoints.1) }
+        guard lineGuides != guides else { return }
+        invalidateGuides(lineGuides)
+        lineGuides = guides
+        invalidateGuides(lineGuides)
+    }
+
+    private func invalidateGuides(_ guides: [MoveAlignment.Guide]) {
+        let padding = 8 / (enclosingScrollView?.magnification ?? 1)
+        for guide in guides {
+            let line = CGRect(origin: guide.start, size: CGSize(width: guide.end.x - guide.start.x,
+                                                               height: guide.end.y - guide.start.y))
+            setNeedsDisplay(line.insetBy(dx: -padding, dy: -padding))
+        }
+    }
+
+    private func drawAlignmentGuides(in context: CGContext) {
+        guard !alignmentGuides.isEmpty else { return }
+        let unit = 1 / (enclosingScrollView?.magnification ?? 1)
+        let path = CGMutablePath()
+        for guide in alignmentGuides {
+            let vertical = guide.start.x == guide.end.x
+            let x: CGFloat = vertical ? 0 : 5 * unit
+            let y: CGFloat = vertical ? 5 * unit : 0
+            path.move(to: CGPoint(x: guide.start.x - x, y: guide.start.y - y))
+            path.addLine(to: CGPoint(x: guide.end.x + x, y: guide.end.y + y))
+        }
+        context.saveGState()
+        context.setLineCap(.round)
+        context.setLineWidth(3 * unit)
+        context.setStrokeColor(CGColor(gray: 1, alpha: 0.8))
+        context.addPath(path)
+        context.strokePath()
+        context.setLineWidth(1.25 * unit)
+        context.setStrokeColor(CGColor(srgbRed: 0.95, green: 0.08, blue: 0.48, alpha: 1))
+        context.addPath(path)
+        context.strokePath()
+        context.restoreGState()
+    }
     /// Page guides do not alter ink coordinates and are excluded from PNG exports.
     private func drawPageBoundaries(in dirtyRect: CGRect, context: CGContext) {
         let height = CGFloat(state.note.pageHeight)
@@ -1270,33 +1618,56 @@ final class InkCanvasView: NSView {
             let y = CGFloat(page)*height
             context.setFillColor(NSColor(srgbRed:0.75,green:0.81,blue:0.89,alpha:1).cgColor)
             context.fill(CGRect(x:dirtyRect.minX,y:y-1/scale,width:dirtyRect.width,height:2/scale))
+            if page < (state.note.pdf?.sizes.count ?? 0) { continue }
             let label = "\(page+1) 페이지" as NSString
             label.draw(at:CGPoint(x:max(12,visibleRect.minX+12/scale),y:y+8/scale),withAttributes:[
                 .font:NSFont.systemFont(ofSize:11/scale,weight:.medium),
                 .foregroundColor:NSColor(srgbRed:0.29,green:0.36,blue:0.47,alpha:1)])
         }
     }
-    /// Grid coordinates are anchored to the paper, so scrolling and partial redraws agree.
+    /// Rasterize visible sheets lazily. Subsequent pen events reuse the page;
+    /// PDF export always draws directly from the original Quartz page.
+    private func drawPDF(in dirtyRect: CGRect, context: CGContext) {
+        guard let source = state.note.pdf, let pdfDocument else { return }
+        let area = dirtyRect.intersection(context.boundingBoxOfClipPath).intersection(bounds)
+        guard !area.isEmpty else { return }
+        let first = max(0, Int(floor(area.minY / source.slot.height)))
+        let last = min(source.sizes.count, Int(ceil(area.maxY / source.slot.height)))
+        guard first < last else { return }
+        let density = hypot(context.ctm.a, context.ctm.b)
+        let scale = min(4, max(0.5, ceil(density * 2) / 2))
+        for index in first..<last {
+            let frame = source.frame(index)
+            guard frame.intersects(area) else { continue }
+            let key = NSNumber(value: index * 10 + Int(scale * 2))
+            var image = pdfPages.object(forKey: key)
+            if image == nil, let page = pdfDocument.page(at: index + 1) {
+                let w = Int(ceil(frame.width * scale)), h = Int(ceil(frame.height * scale))
+                if let buffer = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                    space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
+                    buffer.translateBy(x: 0, y: CGFloat(h))
+                    buffer.scaleBy(x: CGFloat(w)/frame.width, y: -CGFloat(h)/frame.height)
+                    PDFBackground.draw(page, in: CGRect(origin: .zero, size: frame.size), context: buffer)
+                    image = buffer.makeImage()
+                }
+                guard let image else {
+                    PDFBackground.draw(page, in: frame, context: context)
+                    continue
+                }
+                pdfPages.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+            }
+            if let image {
+                context.saveGState()
+                context.translateBy(x: frame.minX, y: frame.maxY)
+                context.scaleBy(x: 1, y: -1)
+                context.draw(image, in: CGRect(origin: .zero, size: frame.size))
+                context.restoreGState()
+            }
+        }
+    }
+
     private func drawGrid(in dirtyRect: CGRect, context: CGContext) {
-        let spacing = CGFloat(AppPreferences.shared.gridSpacing)
-        let visible = dirtyRect.intersection(bounds)
-        guard !visible.isEmpty else { return }
-        context.saveGState()
-        context.clip(to: visible)
-        context.setStrokeColor(AppPreferences.shared.gridColor.cgColor)
-        context.setLineWidth(0.5)
-        let path = CGMutablePath()
-        for x in stride(from: ceil(visible.minX / spacing) * spacing, through: visible.maxX, by: spacing) {
-            path.move(to: CGPoint(x: x, y: visible.minY))
-            path.addLine(to: CGPoint(x: x, y: visible.maxY))
-        }
-        for y in stride(from: ceil(visible.minY / spacing) * spacing, through: visible.maxY, by: spacing) {
-            path.move(to: CGPoint(x: visible.minX, y: y))
-            path.addLine(to: CGPoint(x: visible.maxX, y: y))
-        }
-        context.addPath(path)
-        context.strokePath()
-        context.restoreGState()
+        AppPreferences.shared.notePaper.drawGrid(in: dirtyRect.intersection(bounds), context: context)
     }
 
     private func render(_ stroke: InkStroke, path: CGPath, tail: CGPoint? = nil, in context: CGContext) {
@@ -1308,7 +1679,8 @@ final class InkCanvasView: NSView {
         if let first = stroke.samples.first,
            stroke.samples.allSatisfy({ $0.x == first.x && $0.y == first.y }) {
             // CGPath with no length has no visible stroke; clicks must still leave a dot.
-            context.fillEllipse(in: CGRect(x: first.x - stroke.width / 2, y: first.y - stroke.width / 2,
+            let center = path.isEmpty ? first.point : path.currentPoint
+            context.fillEllipse(in: CGRect(x: center.x - stroke.width / 2, y: center.y - stroke.width / 2,
                                           width: stroke.width, height: stroke.width))
         } else {
             context.addPath(path)

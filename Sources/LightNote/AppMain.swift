@@ -2,6 +2,25 @@ import AppKit
 import SwiftUI
 @preconcurrency import Sparkle
 
+/// An export can outlive its editor window. A normal quit or updater
+/// relaunch waits until pending imports and atomic PDF writes complete.
+@MainActor
+enum PDFJobs {
+    private static var pending: [UUID: Task<Void, Never>] = [:]
+
+    static func run(_ operation: @escaping @MainActor () async throws -> Void) {
+        let key = UUID()
+        pending[key] = Task {
+            defer { pending[key] = nil }
+            do { try await operation() }
+            catch { NSApp.presentError(error) }
+        }
+    }
+    static func finish() async {
+        while let job = pending.values.first { await job.value }
+    }
+}
+
 @MainActor
 final class UpdateAvailability: ObservableObject {
     static let shared = UpdateAvailability()
@@ -11,8 +30,11 @@ final class UpdateAvailability: ObservableObject {
 @main
 @MainActor
 struct LightNoteMain {
+    static let usesTestEnvironment = CommandLine.arguments.contains("--self-test")
+        || CommandLine.arguments.contains("--focus-self-test")
+
     static func main() {
-        if CommandLine.arguments.contains("--self-test") {
+        if usesTestEnvironment {
             // Process-local only: diagnostic crashes must not prompt to reopen user windows.
             var arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
             arguments["ApplePersistenceIgnoreState"] = true
@@ -96,6 +118,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate, NS
             return
         }
         if CommandLine.arguments.contains("--self-test") {
+            if CommandLine.arguments.contains("--render-benchmark") {
+                do { try AppSelfTest.benchmarkRendering(); exit(0) }
+                catch { fputs("RENDER_BENCHMARK_FAILED: \(error)\n", stderr); exit(1) }
+            }
             if CommandLine.arguments.contains("--save-tests-only") {
                 Task { @MainActor in
                     do {
@@ -195,9 +221,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate, NS
         activeNote?.state.duplicateInk?()
     }
     @objc func showNoteLibrary(_ sender: Any?) { NoteLibraryWindowController.shared.present() }
+    @objc func importPDF(_ sender: Any?) { NoteLibrary.shared.presentPDFImport() }
+    @objc func exportPDF(_ sender: Any?) { activeNote?.presentPDFExport() }
     @objc func copySelectionPNG(_ sender: Any?) { activeNote?.state.copySelectionPNG?() }
     @objc func exportSelectionPNG(_ sender: Any?) { activeNote?.state.exportSelectionPNG?() }
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(importPDF(_:)) { return !NoteLibrary.shared.busy }
+        if menuItem.action == #selector(exportPDF(_:)) { return activeNote?.state.exportingPDF == false }
         if menuItem.action == #selector(copySelectionPNG(_:)) || menuItem.action == #selector(exportSelectionPNG(_:)) {
             return !(NSApp.keyWindow?.firstResponder is NSTextView) && (activeNote?.state.hasSelection ?? false)
         }
@@ -220,8 +250,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate, NS
     /// including live input completed while another document was being saved.
     func flushDocumentsBeforeExit() async throws {
         repeat {
+            await PDFJobs.finish()
             for case let document as NoteDocument in documents.documents { document.state.finishInput?() }
             for case let document as NoteDocument in documents.documents { try await document.persistLatest() }
+            await PDFJobs.finish()
             for case let document as NoteDocument in documents.documents { document.state.finishInput?() }
         } while documents.documents.contains { $0.hasUnautosavedChanges }
     }
@@ -314,10 +346,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate, NS
         file.items.last?.target = self
         item(file, "새 노트", #selector(NSDocumentController.newDocument(_:)), "n")
         item(file, "열기…", #selector(NSDocumentController.openDocument(_:)), "o")
+        item(file, "PDF 가져오기…", #selector(importPDF(_:)), "")
+        file.items.last?.target = self
         file.addItem(.separator())
         item(file, "닫기", #selector(NSWindow.performClose(_:)), "w")
         item(file, "저장", #selector(NSDocument.save(_:)), "s")
         item(file, "다른 이름으로 저장…", #selector(NSDocument.saveAs(_:)), "s", modifiers: [.command, .shift])
+        item(file, "PDF로 내보내기…", #selector(exportPDF(_:)), "")
+        file.items.last?.target = self
         let edit = submenu("편집")
         item(edit, "실행 취소", #selector(undoDocument(_:)), "z")
         edit.items.last?.target = self

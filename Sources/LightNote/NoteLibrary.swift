@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import ImageIO
+import UniformTypeIdentifiers
 
 @MainActor
 final class NoteLibrary: ObservableObject {
@@ -147,11 +148,45 @@ final class NoteLibrary: ObservableObject {
     }
     enum Template { case blank, studentConsultation }
     func createNote(template: Template = .blank) async throws {
-        let note = NoteDocument()
         if template == .studentConsultation {
-            note.state.note = try StudentConsultationTemplate.makeNote()
+            try await createNote(contents: StudentConsultationTemplate.makeNote(), name: "학생 신규 상담", in: directory)
+        } else {
+            try await createNote(contents: nil, name: nil, in: directory)
+        }
+    }
+    func presentPDFImport() {
+        guard !busy else { return }
+        busy = true
+        PDFJobs.run { [self] in
+            defer { busy = false }
+            try await choosePDF()
+        }
+    }
+    private func choosePDF() async throws {
+        let panel = NSOpenPanel()
+        panel.title = "PDF 가져오기"
+        panel.message = "원본 PDF를 새 노트에 담아 필기할 수 있습니다."
+        panel.prompt = "가져오기"
+        panel.allowedContentTypes = [.pdf]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        try await importPDF(at: url)
+    }
+    func importPDF(at url: URL) async throws {
+        let folder = directory
+        let contents = try await Task.detached(priority: .userInitiated) {
+            try NoteFile.importingPDF(at: url)
+        }.value
+        let stem = url.deletingPathExtension().lastPathComponent.replacingOccurrences(of: ":", with: "-")
+        try await createNote(contents: contents, name: stem, in: folder)
+    }
+    private func createNote(contents: NoteFile?, name: String?, in directory: URL) async throws {
+        let note = NoteDocument()
+        if let contents, let name {
+            note.state.note = contents
             try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
-            note.fileURL = uniqueURL(name:"학생 신규 상담",directory:directory)
+            note.fileURL = uniqueURL(name:name,directory:directory)
         }
         NSDocumentController.shared.addDocument(note)
         do {
@@ -222,31 +257,17 @@ final class NoteLibrary: ObservableObject {
         context.fill(CGRect(x:0,y:0,width:width,height:height))
         context.translateBy(x:0,y:CGFloat(height)); context.scaleBy(x:scale,y:-scale)
         let page = CGRect(x:0,y:0,width:Double(width)/scale,height:Double(height)/scale)
-        if note.paperStyle == .grid {
-            let step = spacing * max(1,ceil(5/(spacing*scale)))
-            context.setStrokeColor(grid.cgColor); context.setLineWidth(0.4/scale)
-            for x in stride(from:0.0,through:page.maxX,by:step) { context.move(to:CGPoint(x:x,y:0)); context.addLine(to:CGPoint(x:x,y:page.maxY)) }
-            for y in stride(from:0.0,through:page.maxY,by:step) { context.move(to:CGPoint(x:0,y:y)); context.addLine(to:CGPoint(x:page.maxX,y:y)) }
-            context.strokePath()
-        }
-        context.setLineCap(.round); context.setLineJoin(.round)
-        for stroke in note.strokes where stroke.bounds.intersects(page) {
-            if stroke.tool == "image", let data = stroke.imagePNG, let source = CGImageSourceCreateWithData(data as CFData,nil),
-               let image = CGImageSourceCreateImageAtIndex(source,0,nil) {
-                context.saveGState()
-                let rect = stroke.orientImage(in:context)
-                context.translateBy(x:rect.minX,y:rect.maxY)
-                context.scaleBy(x:1,y:-1)
-                context.draw(image,in:CGRect(origin:.zero,size:rect.size))
-                context.restoreGState()
-            } else {
-                context.setStrokeColor(stroke.color.cgColor); context.setFillColor(stroke.color.cgColor)
-                context.setLineWidth(max(stroke.width,0.6/scale))
-                if let point = stroke.samples.first?.point, stroke.samples.allSatisfy({$0.point == point}) {
-                    context.fillEllipse(in:CGRect(x:point.x-stroke.width/2,y:point.y-stroke.width/2,width:stroke.width,height:stroke.width))
-                } else { context.addPath(InkPathBuilder.make(stroke:stroke).path); context.strokePath() }
+        let style = NotePaper(paper: paper, grid: grid, spacing: spacing)
+        let pdf = note.pdf.flatMap { PDFBackground.document($0.data) }
+        let visible = CGRect(x: 0, y: 0, width: page.width, height: min(page.height, note.pageHeight))
+        context.clip(to: visible)
+        do {
+            try NotePageRenderer.drawPaper(note, style: style, pdf: pdf, index: 0,
+                                           rect: visible, context: context, thumbnailScale: scale)
+            for stroke in note.strokes where stroke.bounds.intersects(visible) {
+                try NotePageRenderer.draw(stroke, in: context, minimumWidth: 0.6 / scale)
             }
-        }
+        } catch { return nil }
         guard let image = context.makeImage() else { return nil }
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(output,"public.png" as CFString,1,nil) else { return nil }
@@ -394,6 +415,7 @@ struct NoteLibraryView: View {
                     Menu {
                         Button("새 노트") { run { try await library.createNote() } }
                         Button("학생 신규 상담 · A4 세로") { run { try await library.createNote(template:.studentConsultation) } }
+                        Button("PDF 가져오기…") { library.presentPDFImport() }
                         Divider()
                         Button("새 폴더") { name = ""; creatingFolder = true }
                     } label: {
@@ -412,7 +434,7 @@ struct NoteLibraryView: View {
                         }.frame(maxWidth:.infinity).contentShape(Rectangle())
                     }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
                         .onHover { newNoteHovered = $0 }
-                        .help("새 노트 · 학생 상담 양식 · 새 폴더")
+                        .help("새 노트 · 학생 상담 양식 · PDF 가져오기 · 새 폴더")
                         .accessibilityLabel("신규 문서 또는 폴더 만들기")
                         .accessibilityIdentifier("library-new-note-card")
                 }.padding(24)

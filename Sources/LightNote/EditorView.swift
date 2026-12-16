@@ -89,7 +89,22 @@ struct EditorView: View {
                 Text("·").foregroundStyle(.tertiary)
                 Text("\(state.strokeCount)개 획")
                 Text("·").foregroundStyle(.tertiary)
-                Text("\(state.visiblePage) / \(state.workspacePageCount) 페이지 · " + (state.note.paperStyle == .grid ? "모눈" : "무지"))
+                Text("\(state.visiblePage) / \(state.workspacePageCount) 페이지" +
+                     (state.note.pdf == nil ? (state.note.paperStyle == .grid ? " · 모눈" : " · 무지") : ""))
+                Divider().frame(height: 13)
+                if state.exportingPDF {
+                    ProgressView().controlSize(.small)
+                    Text("PDF 내보내는 중")
+                } else {
+                    Menu {
+                        Button("PDF 가져오기…") { NoteLibrary.shared.presentPDFImport() }
+                        Button("PDF로 내보내기…") { state.document?.presentPDFExport() }
+                    } label: {
+                        Label("PDF", systemImage: "doc.richtext")
+                    }
+                    .menuStyle(.borderlessButton).fixedSize()
+                    .help("PDF 가져오기 · 필기한 노트 내보내기")
+                }
             }.font(.system(size: 11)).foregroundStyle(.secondary)
                 .padding(.horizontal, 18).frame(height: 30).background(.bar)
         }
@@ -715,14 +730,15 @@ private struct ShortcutHelpView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("그리기 도구").font(.headline).padding(.bottom, 6)
                     row(preferences.shortcutLabel(.pen) + " / " + preferences.shortcutLabel(.penAlternate), "펜")
-                    row("⇧ + 펜 드래그", "시작점부터 커서까지 직선 · 떼면 자유 필기")
+                    row("⇧ + 펜 드래그", "직선 · 모눈에 양 끝점 정렬 · ⇧ 떼면 자유 필기")
                     row(preferences.shortcutLabel(.eraser), "획 지우개")
                     row(preferences.shortcutLabel(.selection), "사각형 선택 · 내부 드래그로 이동")
+                    row("⌥ + 드래그", "객체 이동·직선·화살표·사각형의 자석 정렬 잠시 끄기")
                     row(preferences.shortcutLabel(.laser), "레이저 · 다시 누르면 복원, 떼면 1.3초간 사라짐")
                     row(preferences.shortcutLabel(.ellipse), "원 · 타원")
-                    row(preferences.shortcutLabel(.rectangle), "사각형")
+                    row(preferences.shortcutLabel(.rectangle), "사각형 · 모눈에 모서리 정렬")
                     row(preferences.shortcutLabel(.freeArrow), "펜처럼 그리는 자유 화살표")
-                    row(preferences.shortcutLabel(.arrow), "화살표")
+                    row(preferences.shortcutLabel(.arrow), "직선 화살표 · 모눈에 양 끝점 정렬")
                     row("⌘ + 드래그", "원·사각형을 정원·정사각형으로 제한")
                     row(preferences.shortcutLabel(.thinner) + " / " + preferences.shortcutLabel(.thicker), "펜 두께 감소 / 증가")
                     Divider().padding(.vertical, 12)

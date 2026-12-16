@@ -30,6 +30,7 @@ public struct InkSample: Codable, Equatable, Sendable {
 }
 
 public struct InkStroke: Codable, Equatable, Sendable, Identifiable {
+    static let widthRange = 0.1...100.0
     public var id: UUID
     public var color: InkColor
     public var width: Double
@@ -38,6 +39,10 @@ public struct InkStroke: Codable, Equatable, Sendable, Identifiable {
     public var isLocked: Bool { locked == true }
     public var imagePNG: Data? = nil
     public var imageQuarterTurns: Int? = nil
+    // Q arrows normally derive their head from the last few points. After a
+    // resize, retain the transformed wings relative to the tip so a minimum
+    // head size or a different tail direction cannot change the preview.
+    fileprivate var resizedArrowWings: [CGPoint]? = nil
 
     /// Applies image orientation in a top-down drawing context.
     public func orientImage(in context: CGContext) -> CGRect {
@@ -91,6 +96,48 @@ public struct InkStroke: Codable, Equatable, Sendable, Identifiable {
                 samples: [InkSample]) {
         self.id = id; self.color = color; self.width = width; self.tool = "pen"; self.samples = samples
     }
+
+    /// The square root of the area ratio is the uniform scale for a corner
+    /// drag, and the geometric mean of the two scales for a side drag.
+    func resizedWidth(using transform: CGAffineTransform) -> Double {
+        guard tool != "image" else { return width }
+        let scale = sqrt(abs(transform.a * transform.d - transform.b * transform.c))
+        return min(Self.widthRange.upperBound, max(Self.widthRange.lowerBound, width * scale))
+    }
+
+    /// A resize scales the path along each axis, but its outline stays round
+    /// and the redraw padding stays constant. Reuse the indexed bounds.
+    func resizedBounds(_ original: CGRect, using transform: CGAffineTransform) -> CGRect {
+        let scaled = original.applying(transform)
+        guard tool != "image" else { return scaled }
+        let oldInset = width / 2 + redrawPadding
+        let newInset = resizedWidth(using: transform) / 2 + redrawPadding
+        return scaled.insetBy(dx: oldInset * abs(transform.a) - newInset,
+                              dy: oldInset * abs(transform.d) - newInset)
+    }
+
+    func transformed(using transform: CGAffineTransform, resizing: Bool) -> InkStroke {
+        var copy = self
+        if resizing { copy.width = resizedWidth(using: transform) }
+        if tool == "freeArrow", resizing || resizedArrowWings != nil {
+            let head = freeArrowHead
+            if head.count == 3 {
+                var linear = transform
+                linear.tx = 0
+                linear.ty = 0
+                copy.resizedArrowWings = [head[0], head[2]].map {
+                    CGPoint(x: $0.x - head[1].x, y: $0.y - head[1].y).applying(linear)
+                }
+            }
+        }
+        for index in samples.indices {
+            let point = samples[index].point.applying(transform)
+            copy.samples[index].x = point.x
+            copy.samples[index].y = point.y
+        }
+        return copy
+    }
+
     /// Swept eraser hit test: segment crossings count even when events are far apart.
     public func intersectsEraser(from start: CGPoint, to end: CGPoint, radius: CGFloat, polyline: [CGPoint]? = nil) -> Bool {
         guard tool != "image" else { return false }
@@ -123,6 +170,8 @@ public struct InkStroke: Codable, Equatable, Sendable, Identifiable {
         return false
     }
 
+    /// Extra invalidation margin, not part of the visible ink.
+    var redrawPadding: CGFloat { tool == "image" ? 0 : 2 }
     public var bounds: CGRect {
         if tool == "image", samples.count == 3 {
             return CGRect(x:0,y:0,width:1,height:1).applying(imageFrame)
@@ -138,7 +187,7 @@ public struct InkStroke: Codable, Equatable, Sendable, Identifiable {
             minY = min(minY, point.y); maxY = max(maxY, point.y)
         }
         let rect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
-        return tool == "image" ? rect : rect.insetBy(dx: -width / 2 - 2, dy: -width / 2 - 2)
+        return tool == "image" ? rect : rect.insetBy(dx: -width / 2 - redrawPadding, dy: -width / 2 - redrawPadding)
     }
 }
 
@@ -147,20 +196,33 @@ public enum PaperStyle: String, Codable, CaseIterable, Sendable {
 }
 
 public struct NoteFile: Codable, Equatable, Sendable {
-    public static let currentVersion = 1
-    public var version: Int = currentVersion
+    public static let currentVersion = 2
+    // Older readers must reject PDF notes instead of silently dropping the background.
+    public var version: Int = 1
+    static let maximumY: Double = 2_000_000
     public var pageWidth: Double = 794
     public var pageHeight: Double = 1123
     public var paperStyle: PaperStyle = .grid
+    private(set) var pdf: PDFBackground?
     public var strokes: [InkStroke] = []
     public init(strokes: [InkStroke] = []) { self.strokes = strokes }
+    init(importingPDF data: Data) throws {
+        let source = try PDFBackground(data)
+        version = Self.currentVersion
+        pdf = source
+        pageWidth = source.slot.width
+        pageHeight = source.slot.height
+        paperStyle = .blank
+    }
 
     private enum CodingKeys: String, CodingKey {
-        case version, pageWidth, pageHeight, paperStyle, strokes
+        case version, pageWidth, pageHeight, paperStyle, strokes, pdf
     }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         version = try values.decode(Int.self, forKey: .version)
+        guard (1...Self.currentVersion).contains(version) else { throw NoteError.unsupportedVersion(version) }
+        pdf = try values.decodeIfPresent(PDFBackground.self, forKey: .pdf)
         pageWidth = try values.decode(Double.self, forKey: .pageWidth)
         pageHeight = try values.decode(Double.self, forKey: .pageHeight)
         // Documents created before paper styles were introduced remain plain paper.
@@ -179,7 +241,9 @@ public struct NoteFile: Codable, Equatable, Sendable {
     }
     // Validate before replacing the open document, including values that could break rendering.
     public func validate() throws {
-        guard version == Self.currentVersion else { throw NoteError.unsupportedVersion(version) }
+        guard (1...Self.currentVersion).contains(version) else { throw NoteError.unsupportedVersion(version) }
+        guard version == (pdf == nil ? 1 : 2) else { throw NoteError.invalidData }
+        if let pdf, pdf.slot != CGSize(width: pageWidth, height: pageHeight) { throw NoteError.invalidData }
         guard pageWidth.isFinite, pageHeight.isFinite,
               (100...10000).contains(pageWidth), (100...10000).contains(pageHeight) else {
             throw NoteError.invalidData
@@ -187,18 +251,24 @@ public struct NoteFile: Codable, Equatable, Sendable {
         var ids = Set<UUID>()
         for stroke in strokes {
             guard ids.insert(stroke.id).inserted, ["pen", "ellipse", "rectangle", "arrow", "freeArrow", "image"].contains(stroke.tool),
-                  stroke.width.isFinite, (0.1...100).contains(stroke.width),
+                  stroke.width.isFinite, InkStroke.widthRange.contains(stroke.width),
                   !stroke.samples.isEmpty else { throw NoteError.invalidData }
             if stroke.tool == "image" {
                 guard let data = stroke.imagePNG, data.count <= 50_000_000,
                       data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]),
                       stroke.hasValidImageFrame else { throw NoteError.invalidData }
             }
+            if let wings = stroke.resizedArrowWings {
+                guard stroke.tool == "freeArrow", wings.count == 2,
+                      wings.allSatisfy({ abs($0.x) <= 200_000 && abs($0.y) <= 200_000 }) else {
+                    throw NoteError.invalidData
+                }
+            }
             for c in [stroke.color.red, stroke.color.green, stroke.color.blue, stroke.color.alpha] {
                 guard c.isFinite, (0...1).contains(c) else { throw NoteError.invalidData }
             }
             for p in stroke.samples {
-                guard p.x.isFinite, p.y.isFinite, abs(p.x) <= 100000, abs(p.y) <= 100000,
+                guard p.x.isFinite, p.y.isFinite, abs(p.x) <= 100000, (-100000...Self.maximumY).contains(p.y),
                       p.time.isFinite else { throw NoteError.invalidData }
                 if let pressure = p.pressure, !pressure.isFinite || !(0...1).contains(pressure) {
                     throw NoteError.invalidData
@@ -380,6 +450,10 @@ extension InkStroke {
     /// Only the recent tail is visited, so live preview does not rescan long strokes.
     public var freeArrowHead: [CGPoint] {
         guard tool == "freeArrow", let tip = samples.last?.point, samples.count > 1 else { return [] }
+        if let wings = resizedArrowWings, wings.count == 2 {
+            return [CGPoint(x: tip.x + wings[0].x, y: tip.y + wings[0].y), tip,
+                    CGPoint(x: tip.x + wings[1].x, y: tip.y + wings[1].y)]
+        }
         let desired = max(10, width * 4)
         let lookback = min(8, max(4, desired * 0.6))
         let budget = desired / 0.35
