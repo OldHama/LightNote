@@ -32,6 +32,7 @@ final class UpdateAvailability: ObservableObject {
 struct LightNoteMain {
     static let usesTestEnvironment = CommandLine.arguments.contains("--self-test")
         || CommandLine.arguments.contains("--focus-self-test")
+        || CommandLine.arguments.contains("--quick-tools-self-test")
 
     static func main() {
         if usesTestEnvironment {
@@ -40,7 +41,8 @@ struct LightNoteMain {
             arguments["ApplePersistenceIgnoreState"] = true
             UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
         }
-        let focusReturnApp = (CommandLine.arguments.contains("--focus-self-test") || CommandLine.arguments.contains("--toolbar-self-test") || CommandLine.arguments.contains("--library-self-test")) ? NSWorkspace.shared.frontmostApplication : nil
+        let windowTests = ["--focus-self-test", "--toolbar-self-test", "--library-self-test", "--quick-tools-self-test"]
+        let focusReturnApp = windowTests.contains(where: CommandLine.arguments.contains) ? NSWorkspace.shared.frontmostApplication : nil
         let application = NSApplication.shared
         let delegate = AppDelegate()
         delegate.focusTestReturnApplication = focusReturnApp
@@ -100,6 +102,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate, NS
             Task { @MainActor in
                 do { try await AppSelfTest.testToolbarHitAreas(returnTo: focusTestReturnApplication); print("TOOLBAR_HIT_TEST_PASSED"); exit(0) }
                 catch { fputs("TOOLBAR_HIT_TEST_FAILED: \(error)\n", stderr); exit(1) }
+            }
+            return
+        }
+        if CommandLine.arguments.contains("--quick-tools-self-test") {
+            Task { @MainActor in
+                do { try await AppSelfTest.testQuickTools(returnTo: focusTestReturnApplication); print("QUICK_TOOLS_PALETTE_PASSED"); exit(0) }
+                catch { fputs("QUICK_TOOLS_PALETTE_FAILED: \(error)\n", stderr); exit(1) }
             }
             return
         }

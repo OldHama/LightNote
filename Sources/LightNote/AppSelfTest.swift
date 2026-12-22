@@ -456,7 +456,166 @@ enum AppSelfTest {
         print("PDF_CANVAS_TEST_PASSED")
     }
 
+    // Build both forms AppKit can deliver, including a tablet point without any mouse event.
+    private static func penEvent(_ type: NSEvent.EventType, at point: CGPoint, pressure: Double,
+                                 time: TimeInterval, in canvas: InkCanvasView) -> NSEvent {
+        let seed = NSEvent.mouseEvent(with: type == .tabletPoint ? .leftMouseDragged : type,
+            location: canvas.convert(point, to: nil), modifierFlags: [], timestamp: time,
+            windowNumber: canvas.window!.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!
+        let raw = seed.cgEvent!.copy()!
+        if type == .tabletPoint { raw.type = .tabletPointer }
+        raw.setIntegerValueField(.mouseEventSubtype, value: 1)
+        raw.setDoubleValueField(.tabletEventPointPressure, value: pressure)
+        return NSEvent(cgEvent: raw)!
+    }
+
+    // AppKit has no public change-mode event constructor. Model the event
+    // properties read by the window without posting any system input.
+    private final class PencilDoubleTap: NSEvent {
+        override var type: NSEvent.EventType { .changeMode }
+        override var window: NSWindow? { nil }
+        override var windowNumber: Int { 0 }
+    }
+
+    private static func testPencilEraser() throws {
+        let doc = NoteDocument()
+        defer { doc.updateChangeCount(.changeCleared); doc.close() }
+        doc.undoManager?.disableUndoRegistration()
+        let canvas = InkCanvasView(state: doc.state)
+        let state = doc.state
+        state.color = .blue
+        state.width = 3
+        for tool: InkTool in [.pen, .freeArrow, .arrow, .laser, .rectangle, .ellipse, .selection] {
+            state.selectTool(tool)
+            canvas.togglePencilEraser()
+            guard state.tool == .eraser else { throw Failure(message: "Pencil did not select eraser") }
+            canvas.togglePencilEraser()
+            guard state.tool == tool else { throw Failure(message: "Pencil forgot the previous tool") }
+        }
+        state.selectTool(.freeArrow)
+        state.selectTool(.eraser)
+        state.selectTool(.eraser)
+        func command(_ held: Bool) {
+            canvas.flagsChanged(with: NSEvent.keyEvent(with: .flagsChanged, location: .zero,
+                modifierFlags: held ? .command : [], timestamp: 1, windowNumber: 0, context: nil,
+                characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 55)!)
+        }
+        command(true)
+        command(false)
+        canvas.togglePencilEraser()
+        guard state.tool == .freeArrow else { throw Failure(message: "Command replaced eraser history") }
+        state.selectTool(.pen)
+        sendMouse(.leftMouseDown, 90, 70, [], to: canvas)
+        sendMouse(.leftMouseDragged, 120, 70, [], to: canvas)
+        canvas.togglePencilEraser()
+        sendMouse(.leftMouseUp, 120, 70, [], to: canvas)
+        guard state.note.strokes.count == 1, state.note.strokes.first?.samples.count == 2 else {
+            throw Failure(message: "Switching to eraser lost or extended a pen stroke")
+        }
+        sendMouse(.leftMouseDown, 100, 70, [], to: canvas)
+        sendMouse(.leftMouseUp, 100, 70, [], to: canvas)
+        canvas.togglePencilEraser()
+        guard state.note.strokes.isEmpty, state.tool == .pen, state.color == .blue, state.width == 3 else {
+            throw Failure(message: "Pencil eraser failed to erase or restore pen style")
+        }
+        print("PENCIL_ERASER_PASSED")
+    }
+
+    private static func testPenContactRecovery() throws {
+        let doc = NoteDocument()
+        doc.makeWindowControllers()
+        defer { doc.updateChangeCount(.changeCleared); doc.close() }
+        doc.undoManager?.disableUndoRegistration()
+        let window = doc.windowControllers[0].window as! NoteEditorWindow
+        window.makeKeyAndOrderFront(nil)
+        window.contentView?.layoutSubtreeIfNeeded()
+        guard let canvas = window.drawingCanvas else { throw Failure(message: "No pen test canvas") }
+        var time = ProcessInfo.processInfo.systemUptime
+        func send(_ type: NSEvent.EventType, _ x: CGFloat, _ pressure: Double, y: CGFloat = 120) {
+            time += 0.008
+            window.sendEvent(penEvent(type, at: CGPoint(x: x, y: y), pressure: pressure, time: time, in: canvas))
+        }
+        func check(_ count: Int, _ xs: [CGFloat], _ phase: String) throws {
+            guard canvas.displayedStroke == nil, doc.state.note.strokes.count == count,
+                  doc.state.note.strokes.last?.samples.map({ $0.point.x }) == xs else {
+                throw Failure(message: "Lost, split or extended pen stroke during " + phase)
+            }
+        }
+        send(.tabletPoint, 40, 0)
+        send(.tabletPoint, 50, 0.6)
+        send(.tabletPoint, 65, 0.7)
+        send(.tabletPoint, 90, 0)
+        try check(1, [50, 65], "pressure-only contact")
+        send(.tabletPoint, 300, 0.5)
+        send(.tabletPoint, 310, 0)
+        try check(2, [300], "separate tap")
+        send(.leftMouseDragged, 100, 0.6)
+        send(.leftMouseDragged, 120, 0.5)
+        send(.leftMouseUp, 130, 0)
+        try check(3, [100, 120], "missing down")
+        send(.tabletPoint, 140, 0.4)
+        send(.leftMouseDown, 140, 0.4)
+        send(.leftMouseDragged, 160, 0.6)
+        send(.leftMouseUp, 180, 0)
+        try check(4, [140, 160], "delayed down")
+        send(.tabletPoint, 190, 0.7)
+        canvas.finishStroke(reason: "test-disconnect")
+        send(.tabletPoint, 420, 0.6)
+        send(.tabletPoint, 450, 0)
+        try check(6, [420], "reconnected pen")
+        send(.tabletPoint, 50, 0.5, y: -15)
+        send(.tabletPoint, 50, 0, y: -15)
+        doc.state.selectTool(.eraser)
+        send(.tabletPoint, 420, 0.6)
+        send(.tabletPoint, 450, 0)
+        doc.state.selectTool(.pen)
+        try check(6, [420], "non-canvas or other tool")
+        send(.leftMouseDown, 170, 0.5)
+        send(.tabletPoint, 185, 0.7)
+        send(.tabletPoint, 210, 0)
+        try check(7, [170, 185], "missing mouse up")
+        send(.tabletPoint, 375, 0.4)
+        send(.tabletPoint, 380, 0)
+        try check(8, [375], "next contact after missing up")
+        // Sidecar may lose a standalone lift just before a click on a control.
+        // That control must receive the entire sequence, even over the paper.
+        final class ControlProbe: NSView {
+            var released = false
+            override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+            override func mouseDown(with event: NSEvent) {}
+            override func mouseUp(with event: NSEvent) { released = true }
+        }
+        let control = ControlProbe(frame: NSRect(x: 10, y: 90, width: 50, height: 50))
+        canvas.addSubview(control)
+        send(.tabletPoint, 180, 0.6)
+        send(.leftMouseDown, 30, 0.5)
+        send(.leftMouseDragged, 320, 0.7)
+        send(.leftMouseUp, 340, 0)
+        try check(9, [180], "toolbar click after missing lift")
+        guard control.released else { throw Failure(message: "Canvas swallowed control release") }
+        control.removeFromSuperview()
+        send(.tabletPoint, 215, 0.7)
+        send(.tabletPoint, 220, 0)
+        try check(10, [215], "writing after control interaction")
+        if #available(macOS 26.0, *) {
+            send(.leftMouseDown, 240, 0.6)
+            canvas.mouseCancelled(with: penEvent(.leftMouseDragged, at: CGPoint(x: 350, y: 120),
+                                                 pressure: 0, time: time, in: canvas))
+            try check(11, [240], "cancelled input")
+            send(.tabletPoint, 380, 0.5)
+            send(.tabletPoint, 395, 0)
+            try check(12, [380], "writing after cancellation")
+        }
+        let saved = try NoteFile.decode(doc.data(ofType: "com.lightnote.note"))
+        guard saved.strokes.count == doc.state.note.strokes.count, saved.strokes.first?.samples.first?.pressure ?? 0 > 0 else {
+            throw Failure(message: "Recovered contact was not saved")
+        }
+        print("PEN_CONTACT_RECOVERY_PASSED")
+    }
+
     static func run() throws {
+        try testPencilEraser()
+        try testPenContactRecovery()
         try testPartialRedraws()
         try testMoveAlignment()
         try testGridSnap()
@@ -954,6 +1113,14 @@ enum AppSelfTest {
         try expect(AppPreferences(defaults:preferencesDefaults).shortcutKey(.pen) == "p","Shortcut reset did not persist")
         preferencesDefaults.set(["pen":"e"],forKey:AppPreferences.shortcutsKey)
         try expect(AppPreferences(defaults:preferencesDefaults).shortcutKey(.pen) == "p","Corrupt duplicate shortcuts were loaded")
+        preferencesDefaults.set(["pen":"s", "eraser":"t"], forKey: AppPreferences.shortcutsKey)
+        let upgraded = AppPreferences(defaults: preferencesDefaults)
+        try expect(upgraded.shortcutKey(.pen) == "s" && upgraded.shortcutKey(.eraser) == "t" &&
+                   Set(DrawingShortcut.allCases.map { upgraded.shortcutKey($0) }).count == DrawingShortcut.allCases.count,
+                   "Adding quick tools overwrote existing shortcuts")
+        try expect(upgraded.setShortcut(.quickTools, key: "h") == nil &&
+                   AppPreferences(defaults: preferencesDefaults).shortcutKey(.quickTools) == "h",
+                   "Quick tools shortcut did not persist")
         let shortcuts = AppPreferences.shared
         try expect(shortcuts.setShortcut(.pen,key:"k") == nil,"Could not remap live pen key")
         canvas.keyDown(with:toolKey("e",code:14))
@@ -1291,19 +1458,12 @@ enum AppSelfTest {
         try expect(doc.state.tool == .ellipse,"Command broke constrained shape tool")
         canvas.flagsChanged(with:commandFlags(false))
         doc.state.selectTool(.pen)
-        func tabletEvent(_ type: NSEvent.EventType, _ x: Double, _ y: Double,
-                         _ time: Double, pressure: Double) -> NSEvent {
-            let raw = event(type,x,y,time).cgEvent!.copy()!
-            raw.setIntegerValueField(.mouseEventSubtype,value:1)
-            raw.setDoubleValueField(.tabletEventPointPressure,value:pressure)
-            return NSEvent(cgEvent:raw)!
-        }
-        let contact = tabletEvent(.leftMouseDragged,3100,1800,1301,pressure:0.5)
+        let contact = penEvent(.leftMouseDragged, at: CGPoint(x: 3100, y: 1800), pressure: 0.5, time: 1301, in: canvas)
         try expect(contact.subtype == .tabletPoint && contact.pressure > 0,"Tablet fixture lost pressure")
         begin()
         canvas.mouseDown(with:event(.leftMouseDown,3000,1800,1300))
         canvas.mouseDragged(with:contact)
-        canvas.mouseDragged(with:tabletEvent(.leftMouseDragged,3110,1810,1302,pressure:0))
+        canvas.mouseDragged(with: penEvent(.leftMouseDragged, at: CGPoint(x: 3110, y: 1810), pressure: 0, time: 1302, in: canvas))
         canvas.mouseUp(with:event(.leftMouseUp,3120,1820,1303)); end()
         let tabletStroke = doc.state.note.strokes.last!
         try expect(tabletStroke.samples.count == 2 && tabletStroke.samples.last!.point == CGPoint(x:3100,y:1800),
@@ -1858,6 +2018,119 @@ extension AppSelfTest {
 
 
 extension AppSelfTest {
+    static func testQuickTools(returnTo original: NSRunningApplication?) async throws {
+        let doc = NoteDocument(), second = NoteDocument()
+        defer {
+            for note in [doc, second] { note.updateChangeCount(.changeCleared); note.close() }
+            if let original, original.processIdentifier != getpid() {
+                NSApp.yieldActivation(to: original)
+                original.activate(options: [])
+            }
+        }
+        func openEditor(_ note: NoteDocument) async throws -> NoteEditorWindow {
+            NSDocumentController.shared.addDocument(note)
+            note.makeWindowControllers()
+            guard let editor = note.windowControllers.first?.window as? NoteEditorWindow else {
+                throw Failure(message: "Missing quick tools editor")
+            }
+            editor.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            editor.contentView?.layoutSubtreeIfNeeded()
+            for _ in 0..<200 {
+                if NSApp.isActive, editor.isKeyWindow, editor.drawingCanvas != nil { return editor }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            throw Failure(message: "Quick tools editor unavailable. Active \(NSApp.isActive), key \(editor.isKeyWindow), canvas \(editor.drawingCanvas != nil)")
+        }
+        let window = try await openEditor(doc)
+        guard let canvas = window.drawingCanvas, let scroll = canvas.enclosingScrollView else {
+            throw Failure(message: "Missing quick tools canvas")
+        }
+        func toolKey(_ character: String, _ code: UInt16, repeatKey: Bool = false) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: character, charactersIgnoringModifiers: character, isARepeat: repeatKey, keyCode: code)!
+        }
+        // Exercise the same handler as a completed squeeze, without faking a hardware gesture.
+        func quickPick(x: CGFloat, y: CGFloat) async throws {
+            doc.state.toggleQuickTools?(.center)
+            try await Task.sleep(for: .milliseconds(140))
+            window.contentView?.layoutSubtreeIfNeeded()
+            guard doc.state.quickToolsAnchor == .center else { throw Failure(message: "No quick palette") }
+            let center = QuickToolsPalette.position(at: .center, in: scroll.bounds.size)
+            let point = CGPoint(x: center.x + x, y: scroll.isFlipped ? center.y + y : scroll.bounds.height - center.y - y)
+            let location = scroll.convert(point, to: nil)
+            let time = ProcessInfo.processInfo.systemUptime
+            func click(_ type: NSEvent.EventType) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                    timestamp: time + (type == .leftMouseUp ? 0.01 : 0), windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+            }
+            NSApp.postEvent(click(.leftMouseUp), atStart: true)
+            NSApp.sendEvent(click(.leftMouseDown))
+            try await Task.sleep(for: .milliseconds(100))
+            guard doc.state.quickToolsAnchor == nil, doc.state.note.strokes.isEmpty else {
+                throw Failure(message: "Palette tap lost or drew through the control at \(point)")
+            }
+        }
+        NSApp.sendEvent(toolKey("ㄴ", 1))
+        NSApp.sendEvent(toolKey("s", 1, repeatKey: true))
+        guard doc.state.quickToolsAnchor != nil else { throw Failure(message: "Korean-layout S lost") }
+        NSApp.sendEvent(toolKey("s", 1))
+        guard doc.state.quickToolsAnchor == nil else { throw Failure(message: "S did not close quick tools") }
+        doc.state.toggleQuickTools?(.topTrailing)
+        NSApp.sendEvent(toolKey("\u{1b}", 53))
+        guard doc.state.quickToolsAnchor == nil else { throw Failure(message: "Escape did not close quick tools") }
+        try await quickPick(x: 159, y: 0)
+        guard doc.state.color == AppPreferences.shared.palette[9] else { throw Failure(message: "Last swatch lost") }
+        try await quickPick(x: -159, y: 0)
+        guard doc.state.color == AppPreferences.shared.palette[0] else { throw Failure(message: "First swatch lost") }
+        try await quickPick(x: -88, y: 0)
+        try await quickPick(x: 140, y: 48)
+        try await quickPick(x: 66, y: -48)
+        guard doc.state.color == AppPreferences.shared.palette[2], doc.state.width == 3, doc.state.tool == .rectangle else {
+            throw Failure(message: "Palette failed to apply color, width or tool")
+        }
+        NSApp.sendEvent(toolKey("p", 35))
+        guard doc.state.tool == .pen, window.firstResponder === canvas else { throw Failure(message: "Palette took drawing focus") }
+
+        let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 30))
+        canvas.addSubview(field)
+        window.makeFirstResponder(field)
+        doc.state.toggleQuickTools?(.center)
+        guard window.firstResponder === field, doc.state.quickToolsAnchor == nil else {
+            throw Failure(message: "Palette interrupted text entry")
+        }
+        field.removeFromSuperview()
+        window.makeFirstResponder(canvas)
+        doc.state.toggleQuickTools?(.center)
+        try await Task.sleep(for: .milliseconds(120))
+        for (x, pressure): (CGFloat, Double) in [(80, 0.5), (120, 0.6), (140, 0)] {
+            NSApp.sendEvent(penEvent(.tabletPoint, at: CGPoint(x: x, y: 110), pressure: pressure,
+                                     time: ProcessInfo.processInfo.systemUptime, in: canvas))
+            if pressure > 0 { doc.state.toggleQuickTools?(.center) }
+            guard doc.state.quickToolsAnchor == nil else { throw Failure(message: "Palette interrupted a stroke") }
+        }
+        guard doc.state.note.strokes.count == 1, let stroke = doc.state.note.strokes.first,
+              stroke.width == 3, stroke.color == AppPreferences.shared.palette[2], stroke.samples.count == 2 else {
+            throw Failure(message: "Lost the first pencil stroke or style after quick tools")
+        }
+        doc.state.toggleQuickTools?(.center)
+        _ = try await openEditor(second)
+        guard doc.state.quickToolsAnchor == nil else { throw Failure(message: "Inactive palette stayed open") }
+        doc.state.toggleQuickTools?(.center)
+        second.state.toggleQuickTools?(.center)
+        guard second.state.quickToolsAnchor == .center, doc.state.quickToolsAnchor == nil else {
+            throw Failure(message: "Squeeze routed to wrong document")
+        }
+        second.state.toggleQuickTools?(.center)
+        guard second.state.quickToolsAnchor == nil else { throw Failure(message: "Squeeze did not dismiss palette") }
+        second.state.showShortcuts = true
+        second.state.toggleQuickTools?(.center)
+        guard second.state.quickToolsAnchor == nil else { throw Failure(message: "Palette opened behind help") }
+        second.state.showShortcuts = false
+    }
+
     static func testDrawingFocus(returnTo original: NSRunningApplication?) async throws {
         let oldDelay = NSDocumentController.shared.autosavingDelay
         NSDocumentController.shared.autosavingDelay = 60
@@ -1911,6 +2184,18 @@ extension AppSelfTest {
                 context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!
             NSApp.sendEvent(event)
         }
+        func pressureStroke() async throws {
+            let count = doc.state.note.strokes.count
+            for (x, pressure): (CGFloat, Double) in [(90, 0.5), (120, 0.6), (145, 0)] {
+                NSApp.sendEvent(penEvent(.tabletPoint, at: CGPoint(x: x, y: 110), pressure: pressure,
+                                         time: ProcessInfo.processInfo.systemUptime, in: canvas))
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            guard doc.state.note.strokes.count == count + 1,
+                  doc.state.note.strokes.last?.samples.map({ $0.point.x }) == [90, 120] else {
+                throw Failure(message: "Activation lost or split a pressure-only stroke")
+            }
+        }
         // scripts/test-chat-focus.swift types into a separate process, then posts
         // an untargeted shortcut through the system. No key is sent to this window directly.
         if let readyFile = ProcessInfo.processInfo.environment["LIGHTNOTE_CHAT_TEST_READY"] {
@@ -1929,6 +2214,8 @@ extension AppSelfTest {
                 try await waitFor("Typing in another app") { FileManager.default.fileExists(atPath: readyFile + "\(turn)") }
                 if CommandLine.arguments.contains("--system-pointer") {
                     try await waitFor("System stroke") { doc.state.note.strokes.count == turn }
+                } else if CommandLine.arguments.contains("--pressure-only") {
+                    try await pressureStroke()
                 } else {
                     try await Task.sleep(for: .milliseconds(30))
                     mouse(.leftMouseDown, CGPoint(x: 90, y: 110))
@@ -2020,6 +2307,10 @@ extension AppSelfTest {
         guard doc.state.tool == .pen else { throw Failure(message: "Temporary selection survived deactivation") }
         try await drawAndCheck("Finder", y: 100)
         print("FINDER_DRAWING_ACTIVATION_PASSED")
+        try await switchTo(finder, "Finder")
+        try await pressureStroke()
+        try await waitFor("Pen contact without mouse down", focused)
+        print("PEN_CONTACT_ACTIVATION_PASSED")
         if let chrome = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first {
             try await switchTo(chrome, "Chrome")
             try await drawAndCheck("Chrome", y: 150, quick: true, displaceResponder: true)
@@ -2033,6 +2324,8 @@ extension AppSelfTest {
         print("QUICK_STROKE_AND_SHORTCUTS_PASSED")
         NSApp.sendEvent(toolKey("/", 44))
         try await waitFor("Shortcut help opened") { window.attachedSheet?.isKeyWindow == true }
+        window.changeMode(with: PencilDoubleTap())
+        guard doc.state.tool == .pen else { throw Failure(message: "Pencil toggled behind help") }
         doc.state.showShortcuts = false
         try await waitFor("Shortcut help dismissed") { window.attachedSheet == nil && focused() }
         NSApp.sendEvent(toolKey("v", 9))
@@ -2077,6 +2370,8 @@ extension AppSelfTest {
         canvas.addSubview(text)
         window.makeFirstResponder(text)
         doc.state.selectTool(.pen)
+        window.changeMode(with: PencilDoubleTap())
+        guard doc.state.tool == .pen else { throw Failure(message: "Pencil intercepted text editing") }
         NSApp.sendEvent(toolKey("e", 14))
         try await Task.sleep(for: .milliseconds(900))
         guard doc.state.tool == .pen, text.string == "e", window.firstResponder === text else {
@@ -2096,6 +2391,13 @@ extension AppSelfTest {
         guard second.state.tool == .laser, doc.state.tool == .pen else {
             throw Failure(message: "Laser shortcut routed to wrong document")
         }
+        secondWindow.sendEvent(PencilDoubleTap())
+        guard second.state.tool == .eraser, doc.state.tool == .pen else {
+            throw Failure(message: "Pencil did not switch only the active document")
+        }
+        secondWindow.firstResponder?.changeMode(with: PencilDoubleTap())
+        guard second.state.tool == .laser else { throw Failure(message: "Responder did not restore laser") }
+        print("PENCIL_DOUBLE_TAP_ROUTING_PASSED")
         window.makeKeyAndOrderFront(nil)
         try await waitFor("First editor restored", focused)
         NSApp.sendEvent(toolKey("e", 14))
@@ -2132,6 +2434,38 @@ extension AppSelfTest {
             throw Failure(message:"Tools are not a native connected segmented bar")
         }
         if #available(macOS 27.0, *), toolControl.role != .tabs { throw Failure(message:"Tools do not use native tab lens interaction") }
+        if #available(macOS 27.0, *) {
+            guard let surface = toolControl.superview,
+                  surface.gestureRecognizers.contains(where: { $0 is NSClickGestureRecognizer && $0.allowedTouchTypes.contains(.direct) }),
+                  surface.gestureRecognizers.contains(where: { $0 is NSPanGestureRecognizer && $0.allowedTouchTypes.contains(.direct) })
+            else { throw Failure(message: "Missing direct touch tap or drag on toolbar") }
+            // A nested tracking loop holds up keyDown and can wait indefinitely
+            // if the pointing device disconnects. Release it safely on regression.
+            let time = ProcessInfo.processInfo.systemUptime
+            let press: @MainActor @Sendable (NSEvent.EventType) -> NSEvent = { type in
+                NSEvent.mouseEvent(with: type, location: CGPoint(x: 66, y: 29), modifierFlags: [],
+                    timestamp: time + (type == .leftMouseUp ? 0.2 : 0), windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+            }
+            let rescue = Timer(timeInterval: 0.2, repeats: false) { _ in
+                MainActor.assumeIsolated { NSApp.postEvent(press(.leftMouseUp), atStart: true) }
+            }
+            RunLoop.main.add(rescue, forMode: .eventTracking)
+            NSApp.sendEvent(press(.leftMouseDown))
+            guard rescue.isValid else { throw Failure(message: "Toolbar waited for mouseUp in a tracking loop") }
+            rescue.invalidate()
+            NSApp.sendEvent(press(.leftMouseUp))
+            try await Task.sleep(for: .milliseconds(100))
+            guard state.tool == .eraser else { throw Failure(message: "Toolbar release lost") }
+            state.selectTool(.pen)
+            surface.mouseDown(with: press(.leftMouseDown))
+            surface.mouseCancelled(with: press(.leftMouseDragged))
+            surface.mouseUp(with: press(.leftMouseUp))
+            guard state.tool == .pen, toolControl.selectedSegment == 0 else {
+                throw Failure(message: "Cancelled press left stale toolbar selection")
+            }
+            print("NONBLOCKING_TOOLBAR_PASSED")
+        }
         state.selectTool(.pen)
         try await Task.sleep(for:.milliseconds(350))
         state.selectTool(.arrow)
@@ -2269,6 +2603,7 @@ extension AppSelfTest {
         anchor.frame = NSRect(x:100,y:7,width:44,height:44)
         window.contentView = anchor
         window.contentView!.layoutSubtreeIfNeeded()
+        NSApp.activate()
         window.makeKeyAndOrderFront(nil)
         try await Task.sleep(for:.milliseconds(100))
         window.contentView!.layoutSubtreeIfNeeded()

@@ -101,11 +101,25 @@ final class NoteState: NSObject, ObservableObject {
     var pasteInk: (() -> Void)?
     var duplicateInk: (() -> Void)?
     @Published var showShortcuts = false
-    @Published var tool: InkTool = .pen
-    func selectTool(_ tool: InkTool) {
+    @Published var quickToolsAnchor: UnitPoint?
+    var toggleQuickTools: ((UnitPoint?) -> Void)?
+    func dismissQuickTools() {
+        if quickToolsAnchor != nil { quickToolsAnchor = nil }
+    }
+    @Published private(set) var tool: InkTool = .pen
+    private var toolBeforeEraser: InkTool = .pen
+    func selectTool(_ tool: InkTool, restoringAfterCommand: Bool = false) {
+        dismissQuickTools()
         finishInput?()
+        // A temporary Command selection must not replace the eraser's return tool.
+        if tool == .eraser, self.tool != .eraser, !restoringAfterCommand {
+            toolBeforeEraser = self.tool
+        }
         self.tool = tool
         refreshCursor?()
+    }
+    func togglePencilEraser() {
+        selectTool(tool == .eraser ? toolBeforeEraser : .eraser)
     }
     static var colorPresets: [(key: String, name: String, color: InkColor)] { AppPreferences.shared.colorPresets }
     @Published var color: InkColor = .black
@@ -620,6 +634,12 @@ private final class DrawingKeyPanel: NSPanel {
         super.sendEvent(event)
     }
 
+    override func changeMode(with event: NSEvent) {
+        if isKeyWindow, let editor = parent as? NoteEditorWindow {
+            editor.changeMode(with: event)
+        }
+    }
+
     override func resignKey() {
         super.resignKey()
         (parent as? NoteEditorWindow)?.endDrawingPanel()
@@ -675,7 +695,7 @@ final class NoteEditorWindow: NSWindow {
     }
 
     private func shortcutTarget(for event: NSEvent) -> InkCanvasView? {
-        guard event.type == .keyDown || event.type == .flagsChanged,
+        guard event.type == .keyDown || event.type == .flagsChanged || event.type == .changeMode,
               event.window == nil || event.window === self || event.window === drawingPanel,
               attachedSheet == nil, NSApp.modalWindow == nil,
               !(firstResponder is NSText), !(firstResponder is NSTextField),
@@ -691,11 +711,22 @@ final class NoteEditorWindow: NSWindow {
     }
     override func sendEvent(_ event: NSEvent) {
         if routeDrawingShortcut(event) { return }
+        // A pressure-only contact has no AppKit mouse tracking owner.
+        if drawingCanvas?.routeUntrackedPen(event) == true { return }
         super.sendEvent(event)
+    }
+
+    // AppKit can also deliver a Sidecar mode change through the responder chain.
+    override func changeMode(with event: NSEvent) {
+        if !routeDrawingShortcut(event) { super.changeMode(with: event) }
     }
 
     fileprivate func routeDrawingShortcut(_ event: NSEvent) -> Bool {
         if let canvas = shortcutTarget(for: event) {
+            if event.type == .changeMode {
+                canvas.togglePencilEraser()
+                return true
+            }
             let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
 
             if event.type == .keyDown, modifiers.isEmpty, (AppPreferences.shared.shortcutAction(for:event) != nil || [51,53,117].contains(event.keyCode)) {

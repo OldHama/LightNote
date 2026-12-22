@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct EditorView: View {
     @ObservedObject var state: NoteState
+    @Environment(\.preferredPencilSqueezeAction) private var squeezeAction
     @ObservedObject private var preferences = AppPreferences.shared
     @ObservedObject private var updateAvailability = UpdateAvailability.shared
     var body: some View {
@@ -76,6 +77,18 @@ struct EditorView: View {
             .background(.bar)
             Divider()
             CanvasHost(state: state)
+                .onPencilSqueeze { phase in
+                    guard case let .ended(value) = phase, squeezeAction == .showContextualPalette else { return }
+                    state.toggleQuickTools?(value.hoverPose?.anchor)
+                }
+                .overlay {
+                    if let anchor = state.quickToolsAnchor {
+                        GeometryReader { viewport in
+                            QuickToolsPalette(state: state)
+                                .position(QuickToolsPalette.position(at: anchor, in: viewport.size))
+                        }
+                    }
+                }
             Divider()
             HStack {
                 Label(state.tool.title, systemImage: state.tool.symbol)
@@ -175,13 +188,111 @@ private struct FloppyDiskIcon: View {
     }
 }
 
+/// Keep the palette in the editor, so it never takes keyboard focus from the canvas.
+struct QuickToolsPalette: View {
+    @ObservedObject var state: NoteState
+    @ObservedObject private var preferences = AppPreferences.shared
+    static let size = CGSize(width: 376, height: 164)
+
+    static func position(at anchor: UnitPoint, in viewport: CGSize) -> CGPoint {
+        let margin: CGFloat = 8
+        let halfWidth = size.width / 2, halfHeight = size.height / 2
+        let x = anchor.x * viewport.width, y = anchor.y * viewport.height
+        // Prefer the space above the Pencil tip and flip below near the top.
+        let offset = halfHeight + 18
+        let targetY = y >= size.height + 18 + margin ? y - offset : y + offset
+        return CGPoint(x: min(max(x, halfWidth + margin), viewport.width - halfWidth - margin),
+                       y: min(max(targetY, halfHeight + margin), viewport.height - halfHeight - margin))
+    }
+
+    private struct ItemStyle: ButtonStyle {
+        let selected: Bool
+        @State private var hovered = false
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .frame(maxWidth: .infinity).frame(height: 42)
+                .foregroundStyle(selected ? Color.accentColor : .primary)
+                .background {
+                    Capsule().fill(selected ? Color.accentColor.opacity(0.18) :
+                        Color.primary.opacity(hovered || configuration.isPressed ? 0.09 : 0))
+                        .padding(2)
+                }
+                .contentShape(Rectangle())
+                .onHover { hovered = $0 }
+                .scaleEffect(configuration.isPressed ? 0.92 : 1)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 25, style: .continuous)
+        VStack(spacing: 6) {
+            HStack(spacing: 0) {
+                ForEach(DrawingToolStrip.tools, id: \.self) { tool in
+                    Button { state.selectTool(tool) } label: {
+                        Image(systemName: tool.symbol).font(.system(size: 18, weight: .medium))
+                    }
+                    .buttonStyle(ItemStyle(selected: state.tool == tool))
+                    .accessibilityLabel(tool.title).help(tool.title)
+                }
+            }
+            HStack(spacing: 0) {
+                ForEach(preferences.colorPresets, id: \.key) { preset in
+                    let selected = state.color == preset.color
+                    Button {
+                        state.color = preset.color
+                        state.dismissQuickTools()
+                    } label: {
+                        Circle().fill(Color(cgColor: preset.color.cgColor))
+                            .overlay(Circle().strokeBorder(.primary.opacity(0.16)))
+                            .frame(width: 22, height: 22)
+                            .padding(4)
+                            .overlay(Circle().strokeBorder(Color.accentColor, lineWidth: selected ? 2 : 0))
+                    }
+                    .buttonStyle(ItemStyle(selected: false))
+                    .accessibilityLabel(preset.name).help(preset.name)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            HStack(spacing: 0) {
+                ForEach(NoteState.penWidths, id: \.self) { width in
+                    let selected = state.width == width
+                    Button {
+                        state.width = width
+                        state.dismissQuickTools()
+                    } label: {
+                        VStack(spacing: 3) {
+                            Capsule().frame(width: 30, height: width * 1.6).frame(height: 7)
+                            Text(String(format: "%.1f", width)).font(.caption.monospacedDigit())
+                        }
+                    }
+                    .buttonStyle(ItemStyle(selected: selected))
+                    .accessibilityLabel(String(format: "펜 두께 %.1f pt", width))
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(width: Self.size.width, height: Self.size.height)
+        .background {
+            shape.fill(.regularMaterial)
+                .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
+        }
+        .overlay(shape.strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false))
+        .contentShape(shape)
+        .onTapGesture { state.dismissQuickTools() }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("빠른 도구")
+    }
+}
+
 /// Native tab-role segmented bars own the connected glass track and moving lens.
 struct DrawingToolStrip: View {
     @ObservedObject var state: NoteState
-    private let tools: [InkTool] = [.pen,.eraser,.selection,.laser,.ellipse,.rectangle,.freeArrow,.arrow]
+    static let tools: [InkTool] = [.pen,.eraser,.selection,.laser,.ellipse,.rectangle,.freeArrow,.arrow]
     @ObservedObject private var preferences = AppPreferences.shared
     private let actions: [DrawingShortcut] = [.pen,.eraser,.selection,.laser,.ellipse,.rectangle,.freeArrow,.arrow]
     var body: some View {
+        let tools = Self.tools
         NativeToolbarPicker(items:tools.indices.map { index in
             let tool = tools[index]
             return NativeToolbarItem(id:tool.symbol,image:NSImage(systemSymbolName:tool.symbol,accessibilityDescription:tool.title)!,help:actions[index].title + " · " + preferences.shortcutLabel(actions[index]) + (index == 0 ? " / " + preferences.shortcutLabel(.penAlternate) : ""))
@@ -207,6 +318,7 @@ struct ColorPresetStrip: View {
             return NativeToolbarItem(id:key,image:image,help:preset.name + " · " + preset.key)
         },selected:preferences.colorPresets.firstIndex { $0.color == state.color } ?? -1,label:"펜 색상",readSelection:{ preferences.colorPresets.firstIndex { $0.color == state.color } ?? -1 }) { index in
             state.color = preferences.colorPresets[index].color
+            state.dismissQuickTools()
         }.background(ToolbarBarBackground())
     }
 }
@@ -248,6 +360,7 @@ private struct NativeToolbarPicker: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(onSelect:onSelect) }
     func makeNSView(context:Context) -> ToolbarContainer {
         let control = ToolbarSegments()
+        if #available(macOS 27.0, *) { control.role = .tabs }
         control.frame = NSRect(x:0,y:7,width:CGFloat(items.count)*44,height:44)
         control.trackingMode = .selectOne
         control.segmentStyle = .automatic
@@ -257,7 +370,6 @@ private struct NativeToolbarPicker: NSViewRepresentable {
             control.prefersCompactControlSizeMetrics = false
             control.controlSize = .extraLarge; control.borderShape = .capsule
         } else { control.controlSize = .large }
-        if #available(macOS 27.0, *) { control.role = .tabs }
         return ToolbarContainer(control:control)
     }
     func updateNSView(_ container:ToolbarContainer,context:Context) {
@@ -280,17 +392,85 @@ private struct NativeToolbarPicker: NSViewRepresentable {
             onSelect(sender.selectedSegment)
         }
     }
-    final class ToolbarContainer:NSView {
+    // A mouseDown override on NSSegmentedControl forces AppKit's blocking
+    // tracking loop on macOS 27. Track presses on a plain view instead, keeping
+    // the native control for the glass, keyboard and accessibility actions.
+    final class ToolbarContainer: NSView, NSGestureRecognizerDelegate {
         let control: ToolbarSegments
-        init(control:ToolbarSegments) {
-            self.control = control; super.init(frame:.zero)
+        private var mouseTracking = false
+        init(control: ToolbarSegments) {
+            self.control = control
+            super.init(frame: .zero)
             addSubview(control)
+            if #available(macOS 27.0, *) {
+                exclusiveGestureBehavior = .notExclusive
+                let tap = NSClickGestureRecognizer(target: self, action: #selector(touch(_:)))
+                let pan = NSPanGestureRecognizer(target: self, action: #selector(touch(_:)))
+                for gesture in [tap, pan] as [NSGestureRecognizer] {
+                    gesture.allowedTouchTypes = .direct
+                    gesture.delegate = self
+                    addGestureRecognizer(gesture)
+                }
+            }
             needsLayout = true
         }
-        required init?(coder:NSCoder) { fatalError("init(coder:) unavailable") }
+        required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
         override func layout() {
             super.layout()
-            control.frame = NSRect(x:0,y:(bounds.height-44)/2,width:bounds.width,height:44)
+            control.frame = NSRect(x: 0, y: (bounds.height - 44) / 2, width: bounds.width, height: 44)
+        }
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard !isHidden, control.isEnabled, bounds.contains(convert(point, from: superview)) else { return nil }
+            return self
+        }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        // This delegate method filters mouse sequences only. Direct touches
+        // arrive through the recognizers, never through NSWindow.sendEvent.
+        func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer,
+                               shouldAttemptToRecognizeWith event: NSEvent) -> Bool { false }
+        @objc private func touch(_ gesture: NSGestureRecognizer) {
+            switch gesture.state {
+            case .began, .changed: preview(gesture.location(in: self))
+            case .ended: commit(gesture.location(in: self))
+            case .cancelled, .failed: restore()
+            default: break
+            }
+        }
+        override func mouseDown(with event: NSEvent) {
+            mouseTracking = true
+            preview(convert(event.locationInWindow, from: nil))
+        }
+        override func mouseDragged(with event: NSEvent) {
+            guard mouseTracking else { return }
+            preview(convert(event.locationInWindow, from: nil))
+        }
+        override func mouseUp(with event: NSEvent) {
+            guard mouseTracking else { return }
+            mouseTracking = false
+            commit(convert(event.locationInWindow, from: nil))
+        }
+        @available(macOS 26.0, *)
+        override func mouseCancelled(with event: NSEvent) {
+            mouseTracking = false
+            restore()
+        }
+
+        private func segment(at point: CGPoint) -> Int? {
+            guard control.isEnabled, bounds.contains(point), control.segmentCount > 0 else { return nil }
+            return min(control.segmentCount - 1, Int(point.x / bounds.width * CGFloat(control.segmentCount)))
+        }
+        private func restore() {
+            if let current = control.readSelection?() { control.applySelection(current, animated: false) }
+        }
+        private func preview(_ point: CGPoint) {
+            guard let index = segment(at: point) else { restore(); return }
+            control.applySelection(index, animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        }
+        private func commit(_ point: CGPoint) {
+            guard let index = segment(at: point) else { restore(); return }
+            control.applySelection(index, animated: false)
+            if let action = control.action { control.sendAction(action, to: control.target) }
         }
     }
     @available(macOS 26.0, *)
@@ -300,32 +480,18 @@ private struct NativeToolbarPicker: NSViewRepresentable {
     final class KeyboardSelectionMaterial:NSVisualEffectView {
         override func hitTest(_ point:NSPoint) -> NSView? { nil }
     }
-    final class FullTargetSegmentCell:NSSegmentedCell {
-        override func hitTest(for event:NSEvent,in cellFrame:NSRect,of controlView:NSView) -> NSCell.HitResult {
-            if isEnabled, controlView.bounds.contains(controlView.convert(event.locationInWindow,from:nil)) {
-                return [.contentArea,.trackableArea]
-            }
-            return super.hitTest(for:event,in:cellFrame,of:controlView)
-        }
-    }
-    final class ToolbarSegments:NSSegmentedControl {
-        override class var cellClass: AnyClass? {
-            get { FullTargetSegmentCell.self }
-            set {}
-        }
+    final class ToolbarSegments: NSSegmentedControl {
         override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
 
         private var keys: [String] = []
         private var tips: [TooltipAnchorView] = []
         var readSelection: (() -> Int)?
-        private var trackingMouse = false
         private var selectionTarget: Int?
         private var slidingSelection: NSView?
         private var selectionGeneration = UUID()
 
         func applySelection(_ index:Int,animated:Bool) {
-            if trackingMouse { selectionTarget = index; return }
-            if selectionTarget == index, slidingSelection != nil { return }
+            if animated, selectionTarget == index, slidingSelection != nil { return }
             if selectedSegment == index, slidingSelection == nil { selectionTarget = index; return }
             let previous = selectionTarget ?? selectedSegment
             let start = slidingSelection.map { $0.layer?.presentation()?.frame ?? $0.frame }
@@ -377,26 +543,6 @@ private struct NativeToolbarPicker: NSViewRepresentable {
             slidingSelection?.layer?.removeAllAnimations()
             slidingSelection?.removeFromSuperview(); slidingSelection = nil
             if let selectionTarget { selectedSegment = selectionTarget }
-        }
-        override func mouseDown(with event:NSEvent) {
-            finishSelectionSlide()
-            if let current = readSelection?() {
-                selectionTarget = current; selectedSegment = current
-            }
-            trackingMouse = true
-            defer { trackingMouse = false }
-            super.mouseDown(with:event)
-            if let release = NSApp.currentEvent, release.type == .leftMouseUp,
-               release.windowNumber == event.windowNumber {
-                let point = convert(release.locationInWindow,from:nil)
-                if bounds.contains(point), segmentCount > 0 {
-                    let index = min(segmentCount-1,max(0,Int(point.x/bounds.width*CGFloat(segmentCount))))
-                    if selectedSegment != index || readSelection?() != index {
-                        selectedSegment = index; selectionTarget = index
-                        if let action { sendAction(action,to:target) }
-                    }
-                }
-            }
         }
         override func viewWillMove(toWindow newWindow:NSWindow?) {
             if newWindow == nil { finishSelectionSlide() }
@@ -732,6 +878,8 @@ private struct ShortcutHelpView: View {
                     row(preferences.shortcutLabel(.pen) + " / " + preferences.shortcutLabel(.penAlternate), "펜")
                     row("⇧ + 펜 드래그", "직선 · 모눈에 양 끝점 정렬 · ⇧ 떼면 자유 필기")
                     row(preferences.shortcutLabel(.eraser), "획 지우개")
+                    row("펜슬 두 번 탭", "Apple Pencil 측면 · 지우개 ↔ 이전 도구")
+                    row(preferences.shortcutLabel(.quickTools) + " / 스퀴즈", "빠른 도구 · Apple Pencil Pro를 쥐었다 놓기")
                     row(preferences.shortcutLabel(.selection), "사각형 선택 · 내부 드래그로 이동")
                     row("⌥ + 드래그", "객체 이동·직선·화살표·사각형의 자석 정렬 잠시 끄기")
                     row(preferences.shortcutLabel(.laser), "레이저 · 다시 누르면 복원, 떼면 1.3초간 사라짐")

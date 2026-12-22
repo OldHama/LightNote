@@ -22,6 +22,7 @@ struct Failure: Error { let message: String }
     child.executableURL = bundle.appendingPathComponent("Contents/MacOS/LightNote")
     child.arguments = ["--self-test", "--focus-self-test"]
     if systemPointer { child.arguments?.append("--system-pointer") }
+    if CommandLine.arguments.contains("--pressure-only") { child.arguments?.append("--pressure-only") }
     child.environment = ProcessInfo.processInfo.environment.merging(["LIGHTNOTE_CHAT_TEST_READY":ready.path]) { _, new in new }
     child.standardOutput = try FileHandle(forWritingTo: log)
     try child.run()

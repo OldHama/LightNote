@@ -39,6 +39,39 @@ build/LightNote.app/Contents/MacOS/LightNote --self-test
 
 최근 자동 저장 이후의 미저장 획은 손실될 수 있습니다. 강제 종료 순간까지의 완전 복구는 MVP의 보장 범위가 아닙니다.
 
+## 입력 중단과 도구 전환 (0.16.8)
+
+- `--self-test`의 `PEN_CONTACT_RECOVERY_PASSED`는 펜을 뗀 신호가 빠진 직후 다른 버튼을 누르고 종이까지 드래그하는 상황을 포함합니다. 버튼에 놓기 이벤트가 전달되고, 앞선 획에는 드래그 좌표가 섞이지 않아야 합니다. macOS 26 이상에서는 입력 취소 직후의 새 획도 확인합니다.
+- macOS 27 이상에서 `--self-test --toolbar-self-test`를 실행합니다. `NONBLOCKING_TOOLBAR_PASSED`는 버튼을 누른 처리가 놓기 이벤트를 기다리지 않고 반환되며, 취소된 입력의 뒤늦은 놓기 이벤트가 선택을 바꾸지 않는지 검사합니다. 직접 터치용 탭과 드래그 인식기가 연결됐는지도 확인합니다. 전체 검사의 성공 표시는 `TOOLBAR_HIT_TEST_PASSED`입니다.
+- `--self-test --focus-self-test`로 Finder나 Chrome에서 필기를 시작했을 때 편집기가 키 창이 되는지 확인합니다. 실제 앱을 전환하고 마우스·태블릿 이벤트는 합성합니다. 별도 테스트 입력란과의 전환은 아래 채팅 검사 절차를 따릅니다.
+- 실물 환경에서는 iPad의 Sidecar에서 도구와 색상 버튼 가장자리를 손가락으로 누르고, 다른 버튼으로 밀어 선택합니다. Apple Pencil로 필기하다가 펜을 떼고 바로 버튼을 눌러 봅니다. 이어서 E와 F를 눌러 지우개와 펜으로 전환되는지 확인합니다. 연결을 끊었다 붙인 뒤, 창을 조절하지 않고 첫 획부터 이어서 쓸 수 있는지도 확인합니다.
+
+## Apple Pencil Pro 스퀴즈와 빠른 도구 (0.16.7)
+
+화면 잠금이 풀린 macOS에서 아래 검사를 실행합니다.
+
+```sh
+log_dir="$(mktemp -d)"
+open -n -W --stdout "$log_dir/output" --stderr "$log_dir/errors" build/LightNote.app --args --self-test --quick-tools-self-test
+cat "$log_dir/output" "$log_dir/errors"
+```
+
+- `QUICK_TOOLS_PALETTE_PASSED`는 한글 입력 상태의 S, 키 반복, Esc, 양쪽 끝 색상, 굵기와 도구 선택, 선택 직후의 첫 획, 텍스트 입력, 도움말, 두 창 사이의 전환을 확인합니다. 스퀴즈 완료 시 호출되는 함수를 직접 실행합니다.
+- `--self-test`는 S를 다른 도구에 할당한 기존 사용자의 단축키와 빠른 도구 키 변경을 확인합니다.
+- 실물 Apple Pencil Pro를 연결한 Sidecar에서 펜촉을 네 모서리로 옮기고 쥐었다 놓습니다. 한 번만 열리고 팔레트 전체가 용지 안에 보여야 합니다. 필기 중에는 열리지 않아야 합니다. 색을 고르고 바로 그린 뒤 두 번 탭으로 지우개와 이전 도구를 오갈 수 있는지도 확인합니다.
+
+## Apple Pencil 측면 두 번 탭 (0.16.6)
+
+- 일반 앱 검사의 `PENCIL_ERASER_PASSED`는 지우개를 제외한 7가지 도구로 돌아가는지, 지우개를 다시 선택하거나 ⌘로 임시 선택을 해도 이전 도구가 유지되는지 검사합니다. 그리던 선을 마친 뒤 지우고 펜 색과 굵기를 유지하는지도 확인합니다.
+- `--self-test --focus-self-test`의 `PENCIL_DOUBLE_TAP_ROUTING_PASSED`는 테스트용 `NSEvent`로 편집 창과 응답 체인의 `changeMode(with:)`를 검사합니다. 다른 노트, 도움말 뒤의 편집기, 텍스트 입력 중인 노트에는 적용되지 않아야 합니다.
+- 실기기에서는 Sidecar의 두 번 탭 옵션을 켜고 필기 화면에서 Apple Pencil 측면을 두 번 탭합니다. 지우개 커서와 도구 표시를 확인하고 한 획을 지운 후 다시 두 번 탭해 이전 도구로 그려 봅니다. 펜촉으로 종이를 두 번 찍는 동작은 점 두 개만 남겨야 합니다.
+
+## 펜 접촉 신호로 필기 시작과 종료 확인 (0.16.5)
+
+`--self-test`의 `PEN_CONTACT_RECOVERY_PASSED`는 편집 창에 합성한 태블릿 이벤트를 전달해 검사합니다. 클릭 없이 들어온 필압과 드래그, 뒤늦은 클릭, 짧은 점, 입력 중단 직후 새 획, 클릭 해제 없이 필압만 0으로 돌아온 경우를 포함합니다. 획을 나눠 저장했는지, 펜을 뗀 좌표가 끝에 붙지 않았는지, 툴바와 다른 도구에서 새 획이 생기지 않았는지 확인합니다.
+
+`--self-test --focus-self-test`의 `PEN_CONTACT_ACTIVATION_PASSED`는 Finder가 전면인 상태에서 마우스 클릭 없이 압력 신호만 보내 첫 획과 입력 포커스를 확인합니다.
+
 ## Sidecar 실기기 확인 (미실시)
 
 1. Mac/iPad 모델, macOS/iPadOS 버전, 연결 방식, 디스플레이 배율을 기록합니다.
@@ -51,7 +84,7 @@ build/LightNote.app/Contents/MacOS/LightNote --self-test
 
 ## 진단 로그
 
-개인 필기 좌표나 파일 경로는 로그에 남기지 않습니다. 획 종료 시 샘플 수·이벤트 수·tablet 이벤트 수·종료 이유만 기록합니다.
+개인 필기 좌표나 파일 경로는 로그에 남기지 않습니다. 클릭 없이 필압으로 시작하면 `Pen contact recovered without mouse down`이 기록됩니다. 획 종료 시 샘플 수·이벤트 수·tablet 이벤트 수·종료 이유를 기록합니다. `finish=pressure-lift`는 필압이 0으로 돌아와 획을 마친 경우입니다.
 
 ```sh
 log stream --level debug --predicate 'subsystem == "com.lightnote.app"'
@@ -274,9 +307,13 @@ swift scripts/test-chat-focus.swift
 swift scripts/test-chat-focus.swift --panel
 swift scripts/test-chat-focus.swift --system-pointer
 swift scripts/test-chat-focus.swift --panel --system-pointer
+swift scripts/test-chat-focus.swift --pressure-only
+swift scripts/test-chat-focus.swift --panel --pressure-only
 ```
 
 기본 화면의 테스트용 채팅 입력란과 마지막 화면의 임시 노트를 두 번 오갑니다. Sidecar 화면이 마지막 화면이면 그곳에 노트를 띄웁니다. 기본 검사는 시스템 클릭 없이 편집 창에 획 이벤트를 전달합니다. `--system-pointer`는 macOS를 통해 마우스 드래그를 보내고 `--panel`은 다른 앱의 활성 상태를 유지한 채 키보드 입력만 받는 채팅 패널을 사용합니다.
+
+`--pressure-only`는 클릭 신호 없이 필압이 있는 접촉 두 번과 필압이 0인 떼기 한 번을 한 획으로 보냅니다. 각 전환에서 앞의 두 좌표만 남아야 합니다.
 
 모두 채팅 입력란에 한 글자를 먼저 입력합니다. 한 획을 마친 뒤 100ms 후에 대상 앱을 지정하지 않고 macOS에 E를 보냅니다. 노트가 지우개로 바뀐 뒤 F로 펜이 복원되고 채팅에 추가 글자가 없어야 합니다. 다시 채팅창을 클릭해 입력한 뒤 두 번째 필기와 전환까지 통과하면 `CHAT_TO_EDITOR_PASSED`가 출력됩니다. 실제 펜촉 접촉은 별도로 확인해야 합니다.
 

@@ -96,10 +96,19 @@ final class AppPreferences: ObservableObject {
         penColor = stored.penColor; penWidth = stored.penWidth; defaultPaper = stored.paper
         paperColor = stored.paperColor; gridColor = stored.gridColor; gridSpacing = stored.gridSpacing
         palette = stored.palette
-        if let saved = defaults.dictionary(forKey:Self.shortcutsKey) as? [String:String] {
+        if var saved = defaults.dictionary(forKey:Self.shortcutsKey) as? [String:String] {
+            // Older profiles may already use S. Preserve their bindings on upgrade.
+            let quick = DrawingShortcut.quickTools
+            let needsAlternate = saved[quick.rawValue] == nil && saved.values.contains(quick.defaultKey)
+            if needsAlternate {
+                let used = Set(DrawingShortcut.allCases.map { saved[$0.rawValue] ?? $0.defaultKey })
+                saved[quick.rawValue] = (["t", "b", "g"] + DrawingShortcut.availableKeys).first { !used.contains($0) }
+            }
             let resolved = DrawingShortcut.allCases.map { saved[$0.rawValue] ?? $0.defaultKey }
             if resolved.allSatisfy({ DrawingShortcut.availableKeys.contains($0) }), Set(resolved).count == resolved.count {
-                shortcutKeys = saved.filter { DrawingShortcut(rawValue:$0.key) != nil }
+                let validKeys = saved.filter { DrawingShortcut(rawValue:$0.key) != nil }
+                shortcutKeys = validKeys
+                if needsAlternate { defaults.set(validKeys, forKey: Self.shortcutsKey) }
             }
         }
         automaticChecks = defaults.object(forKey: "SUEnableAutomaticChecks") as? Bool ?? true

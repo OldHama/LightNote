@@ -3,14 +3,14 @@ import SwiftUI
 
 /// Physical keys preserve drawing shortcuts while a Korean input source is active.
 enum DrawingShortcut: String, CaseIterable, Identifiable {
-    case pen, penAlternate, eraser, selection, laser, ellipse, rectangle, freeArrow, arrow, thinner, thicker, help
+    case pen, penAlternate, eraser, selection, laser, ellipse, rectangle, freeArrow, arrow, thinner, thicker, quickTools, help
     case color1, color2, color3, color4, color5, color6, color7, color8, color9, color0
     var id: String { rawValue }
     var defaultKey: String {
         switch self {
         case .pen: "p"; case .penAlternate: "f"; case .eraser: "e"; case .selection: "v"
         case .laser: "l"; case .ellipse: "c"; case .rectangle: "r"; case .freeArrow: "q"; case .arrow: "a"
-        case .thinner: "["; case .thicker: "]"; case .help: "/"
+        case .thinner: "["; case .thicker: "]"; case .quickTools: "s"; case .help: "/"
         default: String(rawValue.suffix(1))
         }
     }
@@ -18,7 +18,7 @@ enum DrawingShortcut: String, CaseIterable, Identifiable {
         switch self {
         case .pen: "펜"; case .penAlternate: "펜 보조 단축키"; case .eraser: "획 지우개"; case .selection: "객체 선택"
         case .laser: "레이저"; case .ellipse: "원 / 타원"; case .rectangle: "사각형"; case .freeArrow: "자유 화살표"; case .arrow: "화살표"
-        case .thinner: "펜 두께 감소"; case .thicker: "펜 두께 증가"; case .help: "단축키 도움말"
+        case .thinner: "펜 두께 감소"; case .thicker: "펜 두께 증가"; case .quickTools: "빠른 도구"; case .help: "단축키 도움말"
         default: "색상 " + defaultKey
         }
     }

@@ -263,7 +263,9 @@ final class InkCanvasView: NSView {
     private let log = Logger(subsystem: "com.lightnote.app", category: "Input")
     private var diagnosticEvents = 0
     private var diagnosticTabletEvents = 0
-    private var tabletContactSeen = false
+    private enum PenInput { case mouse, trackedTablet, pressureOnly }
+    private var penInput = PenInput.mouse
+    private var trackingOtherView = false
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -285,6 +287,7 @@ final class InkCanvasView: NSView {
         state.copyInk = { [weak self] in self?.copySelection() }
         state.pasteInk = { [weak self] in self?.pasteSelection() }
         state.duplicateInk = { [weak self] in self?.duplicateSelection() }
+        state.toggleQuickTools = { [weak self] anchor in self?.toggleQuickTools(at: anchor) }
         state.refreshAppearance = { [weak self] in
             self?.refreshRectangleHover()
             self?.needsDisplay = true
@@ -303,7 +306,7 @@ final class InkCanvasView: NSView {
         }
         NotificationCenter.default.addObserver(self, selector: #selector(appResigned),
             name: NSApplication.willResignActiveNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(restoreDrawingResponder),
+        NotificationCenter.default.addObserver(self, selector: #selector(appActivated),
             name: NSApplication.didBecomeActiveNotification, object: nil)
     }
     private func updateStrokes(_ delta: RecoveryDelta?, dirty: CGRect?) {
@@ -421,12 +424,15 @@ final class InkCanvasView: NSView {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     @objc private func appResigned() {
+        trackingOtherView = false
+        state.dismissQuickTools()
         focusRequest = nil
         finishStroke(reason: "app-inactive")
         updateCommandSelection(false)
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
+        trackingOtherView = false
         focusRequest = nil
         if let window {
             if let editor = window as? NoteEditorWindow, editor.drawingCanvas === self {
@@ -460,6 +466,8 @@ final class InkCanvasView: NSView {
         DispatchQueue.main.async { [weak self] in self?.restoreDrawingResponder() }
     }
     @objc private func windowResigned() {
+        trackingOtherView = false
+        state.dismissQuickTools()
         focusRequest = nil
         finishStroke(reason: "window-inactive")
         updateCommandSelection(false)
@@ -472,13 +480,42 @@ final class InkCanvasView: NSView {
         active != nil || shapeDraft != nil || activeLaser != nil || erasingLast != nil ||
         marqueeStart != nil || moveDrag != nil || resizeDrag != nil || rotationDrag != nil
     }
+    private func toggleQuickTools(at anchor: UnitPoint?) {
+        // SwiftUI can deliver one squeeze to all visible editors. Only the
+        // document accepting drawing input may display the palette.
+        guard NSApp.isActive, let editor = window as? NoteEditorWindow,
+              editor.drawingCanvas === self, editor.hasDrawingFocus, canRestoreFocus(in: editor),
+              !inputInProgress, !state.showShortcuts, !state.showStickers,
+              let scroll = enclosingScrollView else { return }
+        if state.quickToolsAnchor != nil {
+            state.dismissQuickTools()
+            return
+        }
+        updateCommandSelection(false)
+        if let anchor, anchor.x.isFinite, anchor.y.isFinite {
+            state.quickToolsAnchor = anchor
+        } else {
+            // Hover is optional. Both SwiftUI's anchor and the fallback are
+            // relative to the viewport, independent of paper zoom and scroll.
+            let point = scroll.convert(editor.mouseLocationOutsideOfEventStream, from: nil)
+            let bounds = scroll.bounds
+            guard bounds.contains(point) else { state.quickToolsAnchor = .center; return }
+            let y = (point.y - bounds.minY) / bounds.height
+            state.quickToolsAnchor = UnitPoint(x: (point.x - bounds.minX) / bounds.width,
+                                              y: scroll.isFlipped ? y : 1 - y)
+        }
+    }
+    func togglePencilEraser() {
+        updateCommandSelection(false)
+        state.togglePencilEraser()
+    }
     private func updateCommandSelection(_ held: Bool, completed: Bool = false) {
         guard !inputInProgress else { return }
         if let previous = commandPreviousTool {
             guard !held || completed else { return }
             if state.tool == .selection && selectedIDs.isEmpty {
                 commandPreviousTool = nil
-                state.selectTool(previous)
+                state.selectTool(previous, restoringAfterCommand: true)
             } else if !held {
                 commandPreviousTool = nil
             }
@@ -498,6 +535,20 @@ final class InkCanvasView: NSView {
 
     private var focusRequest: UUID?
     var awaitingDrawingFocus: Bool { focusRequest != nil }
+
+    @objc private func appActivated() {
+        // Activation can restore a different document even after the pen made
+        // this one key. Complete the pending handoff here, not on later retries
+        // when the user may already have switched to a different window.
+        if focusRequest != nil, let editor = window as? NoteEditorWindow,
+           editor.drawingCanvas === self, !editor.hasDrawingFocus, canRestoreFocus(in: editor),
+           !(NSApp.keyWindow is NSPanel), NSApp.keyWindow?.attachedSheet == nil,
+           NSApp.keyWindow?.sheetParent == nil {
+            editor.makeKeyAndOrderFront(nil)
+            if !editor.isMainWindow { editor.makeMain() }
+        }
+        restoreDrawingResponder()
+    }
 
     // AppKit can restore the hosting view after mouseDown, in either activation order.
     // Finish the pending handoff before the next key, even for a very short stroke.
@@ -604,6 +655,18 @@ final class InkCanvasView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        state.dismissQuickTools()
+        // The system can report tip contact immediately before the matching mouse down.
+        // Hand tracking back to AppKit without committing an extra dot.
+        if penInput == .pressureOnly, let last = active?.samples.last,
+           abs(event.timestamp - last.time) < 0.05 {
+            let p = convert(last.point, to: nil)
+            if hypot(p.x - event.locationInWindow.x, p.y - event.locationInWindow.y) <= 8 {
+                penInput = .trackedTablet
+                if p != event.locationInWindow { append(event) }
+                return
+            }
+        }
         focusForDrawing(starting: true)
         finishStroke(reason: "new-down")
         updateCommandSelection(event.modifierFlags.contains(.command))
@@ -681,14 +744,92 @@ final class InkCanvasView: NSView {
             erase(with: event)
             return
         }
+        beginPen(with: event)
+    }
+
+    private func beginPen(with event: NSEvent, input: PenInput = .mouse) {
         active = InkStroke(color: state.color, width: state.width, samples: [])
         if state.tool == .freeArrow { active?.tool = "freeArrow" }
         liveInk = InkPathBuilder()
         diagnosticEvents = 0; diagnosticTabletEvents = 0
-        tabletContactSeen = false
+        penInput = input
         append(event)
     }
+
+    private func hitsPaper(_ event: NSEvent) -> Bool {
+        guard let window, event.window === window, let root = window.contentView else { return false }
+        let point = root.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+        return root.hitTest(point) === self && visibleRect.contains(convert(event.locationInWindow, from: nil))
+    }
+
+    // Only recover a missing down on the paper. A drag that began on a control
+    // belongs to that control even after the tip crosses back over the paper.
+    func routeUntrackedPen(_ event: NSEvent) -> Bool {
+        if event.type == .leftMouseDown {
+            trackingOtherView = !hitsPaper(event)
+            if trackingOtherView {
+                focusRequest = nil
+                if inputInProgress {
+                    finishStroke(reason: "control-down")
+                    finishLaser()
+                }
+            }
+            return false
+        }
+        guard event.type == .tabletPoint || event.type == .leftMouseDragged || event.type == .leftMouseUp else {
+            return false
+        }
+        if trackingOtherView {
+            if event.type == .leftMouseUp { trackingOtherView = false; return false }
+            // A control can consume its own mouseUp. A fresh standalone contact
+            // must still work after that, without requiring a click or resize.
+            guard event.type == .tabletPoint, NSEvent.pressedMouseButtons & 1 == 0 else { return false }
+            trackingOtherView = false
+        }
+        // A standalone lift can be the only release even with a normal mouse down.
+        // Keep ordinary mouse drags independent from tablet hover events.
+        let tablet = event.type == .tabletPoint || (event.type == .leftMouseDragged && event.subtype == .tabletPoint)
+        if tablet, event.pressure == 0, penInput != .mouse,
+           event.type == .tabletPoint || penInput == .pressureOnly {
+            if event.timestamp >= lastTimestamp { finishStroke(reason: "pressure-lift") }
+            return true
+        }
+        if penInput == .pressureOnly {
+            guard event.timestamp >= lastTimestamp else { return true }
+            if event.type == .leftMouseUp {
+                mouseUp(with: event)
+            } else {
+                focusForDrawing()
+                append(event)
+            }
+            return true
+        }
+        guard tablet, !inputInProgress, event.pressure > 0, state.tool == .pen || state.tool == .freeArrow,
+              event.modifierFlags.intersection([.command, .control]).isEmpty,
+              let window, canRestoreFocus(in: window), hitsPaper(event) else { return false }
+        // A nonactivating panel in another app may own the keyboard while our
+        // drawing panel still looks key. Reproduce the handoff of a real down.
+        if let editor = window as? NoteEditorWindow, !editor.isKeyWindow, editor.hasDrawingFocus {
+            editor.makeKey()
+        }
+        focusForDrawing(starting: true)
+        state.dismissQuickTools()
+        beginPen(with: event, input: .pressureOnly)
+        log.debug("Pen contact recovered without mouse down")
+        return true
+    }
+
+    @available(macOS 26.0, *)
+    override func mouseCancelled(with event: NSEvent) {
+        trackingOtherView = false
+        focusRequest = nil
+        finishStroke(reason: "mouse-cancelled")
+        finishLaser()
+        updateCommandSelection(false)
+    }
+
     override func mouseDragged(with event: NSEvent) {
+        if (penInput == .pressureOnly || !inputInProgress), routeUntrackedPen(event) { return }
         if inputInProgress { focusForDrawing() }
         if shapeDraft != nil { updateShape(with: event); return }
         if activeLaser != nil { appendLaser(event); return }
@@ -723,12 +864,13 @@ final class InkCanvasView: NSView {
         guard active != nil else { return }
         // A tablet release can carry a hover position after the tip left the glass.
         // End at the last contact sample; ordinary mouse releases keep their endpoint.
-        if !tabletContactSeen { append(event) }
+        if penInput == .mouse { append(event) }
         else { constrainPen(event.modifierFlags) }
         finishStroke(reason: "up")
     }
     override func tabletPoint(with event: NSEvent) {
         // AppKit may deliver independent tablet-point events between mouse events.
+        if routeUntrackedPen(event) { return }
         if event.pressure == 0, !inputInProgress, state.tool == .rectangle {
             mouseMoved(with: event)
             return
@@ -736,6 +878,7 @@ final class InkCanvasView: NSView {
         if event.pressure > 0, inputInProgress || visibleRect.contains(convert(event.locationInWindow, from: nil)) {
             focusForDrawing(starting: !inputInProgress)
         }
+        if active != nil, event.pressure == 0 { return }
         if shapeDraft != nil { updateShape(with: event); return }
         if activeLaser != nil { appendLaser(event); return }
         if marqueeStart != nil || moveDrag != nil || resizeDrag != nil || rotationDrag != nil { updateSelection(with: event); return }
@@ -748,6 +891,7 @@ final class InkCanvasView: NSView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
+        state.dismissQuickTools()
         let point = convert(event.locationInWindow,from:nil)
         guard state.tool == .selection, !selectedIDs.isEmpty,
               let rect = displayedSelectionBounds, rect.contains(point) else { return nil }
@@ -1289,16 +1433,16 @@ final class InkCanvasView: NSView {
 
     private func append(_ event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        guard point.x.isFinite, point.y.isFinite else { return }
+        // Stale samples must not affect contact state or create a backward segment.
+        if active?.samples.isEmpty == false, event.timestamp < lastTimestamp { return }
         let tablet = event.type == .tabletPoint || event.subtype == .tabletPoint
         let pressure = tablet ? Double(min(1, max(0, event.pressure))) : nil
         if let pressure {
-            if pressure == 0 && tabletContactSeen { return }
-            if pressure > 0 { tabletContactSeen = true }
+            if pressure == 0 && penInput != .mouse { return }
+            if pressure > 0 && penInput == .mouse { penInput = .trackedTablet }
         }
         let sample = InkSample(x: point.x, y: point.y, time: event.timestamp, pressure: pressure)
-        guard point.x.isFinite, point.y.isFinite else { return }
-        // Out-of-order samples cannot create a backward segment. Same timestamps remain valid.
-        if active?.samples.isEmpty == false, event.timestamp < lastTimestamp { return }
         lastTimestamp = event.timestamp
         diagnosticEvents += 1
         if tablet { diagnosticTabletEvents += 1 }
@@ -1346,6 +1490,7 @@ final class InkCanvasView: NSView {
         erasingLast = point
     }
     func finishStroke(reason: String) {
+        penInput = .mouse
         rectangleHoverLocation = nil
         clearLineGuides()
         // Only an actual mouse release (or replacement down event) starts laser fading.
@@ -1383,6 +1528,15 @@ final class InkCanvasView: NSView {
     override func keyDown(with event: NSEvent) {
         // Handle only canvas input, so text editors retain normal bracket typing.
         if event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+            let action = AppPreferences.shared.shortcutAction(for: event)
+            if action == .quickTools {
+                if !event.isARepeat { toggleQuickTools(at: nil) }
+                return
+            }
+            if state.quickToolsAnchor != nil {
+                state.dismissQuickTools()
+                if event.keyCode == 53 { return }
+            }
             updateCommandSelection(false)
             if state.tool == .selection, event.keyCode == 51 || event.keyCode == 117 {
                 guard !selectedIDs.isEmpty else { return }
@@ -1395,7 +1549,7 @@ final class InkCanvasView: NSView {
                 if deletesInk { state.selectTool(.pen) }
                 return
             }
-            if let action = AppPreferences.shared.shortcutAction(for:event) {
+            if let action {
                 if let tool = action.tool { state.selectTool(tool) }
                 else {
                     switch action {
