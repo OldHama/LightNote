@@ -109,6 +109,50 @@ enum AppSelfTest {
         print("PARTIAL_REDRAW_TEST_PASSED")
     }
 
+    private static func testPageLabelRedraws() throws {
+        let state = NoteState()
+        state.note.paperStyle = .blank
+        let canvas = InkCanvasView(state: state)
+        let scroll = InkScrollView(state: state)
+        scroll.frame = NSRect(x: 0, y: 0, width: 320, height: 180)
+        scroll.documentView = canvas
+        canvas.expandWorkspace(to: NSSize(width: 4096, height: state.note.pageHeight * 4))
+        let boundary = state.note.pageHeight * 3
+        for scale: CGFloat in [0.25, 1, 2.5, 4] {
+            scroll.magnification = scale
+            let context = CGContext(data: nil, width: 640, height: 48, bitsPerComponent: 8, bytesPerRow: 2560,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            context.translateBy(x: 0, y: 40)
+            context.scaleBy(x: scale, y: -scale)
+            context.translateBy(x: 0, y: -boundary)
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            func redraw(_ x: CGFloat, _ width: CGFloat) {
+                let region = CGRect(x: x / scale, y: boundary - 8 / scale, width: width / scale, height: 48 / scale)
+                scroll.contentView.scroll(to: region.origin)
+                context.saveGState()
+                context.clip(to: region)
+                canvas.draw(region)
+                context.restoreGState()
+            }
+            redraw(0, 640)
+            let full = Data(bytes: context.data!, count: context.bytesPerRow * context.height)
+            guard full.contains(where: { $0 < 160 }) else { throw Failure(message: "Page label missing") }
+            // Simulate newly exposed strips while scrolling back across page 4.
+            redraw(560, 80)
+            guard canvas.visibleRect.minX > 0, scroll.magnification == scale else {
+                throw Failure(message: "Page label test did not scroll at \(scale)x")
+            }
+            for offset in stride(from: 480, through: 0, by: -80) { redraw(CGFloat(offset), 80) }
+            guard canvas.visibleRect.minX == 0,
+                  Data(bytes: context.data!, count: full.count) == full else {
+                throw Failure(message: "Horizontal scrolling duplicated the page label at \(scale)x")
+            }
+        }
+        print("PAGE_LABEL_REDRAW_PASSED")
+    }
+
     private static func sendMouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat,
                                   _ flags: NSEvent.ModifierFlags, to canvas: InkCanvasView) {
         let point = canvas.convert(CGPoint(x: x, y: y), to: nil)
@@ -617,6 +661,7 @@ enum AppSelfTest {
         try testPencilEraser()
         try testPenContactRecovery()
         try testPartialRedraws()
+        try testPageLabelRedraws()
         try testMoveAlignment()
         try testGridSnap()
         try testResizeWidths()

@@ -1774,7 +1774,10 @@ final class InkCanvasView: NSView {
             context.fill(CGRect(x:dirtyRect.minX,y:y-1/scale,width:dirtyRect.width,height:2/scale))
             if page < (state.note.pdf?.sizes.count ?? 0) { continue }
             let label = "\(page+1) 페이지" as NSString
-            label.draw(at:CGPoint(x:max(12,visibleRect.minX+12/scale),y:y+8/scale),withAttributes:[
+            // AppKit reuses scrolled pixels. Anchor the label to the page so each
+            // newly exposed strip paints the same content as a full redraw.
+            let origin = CGPoint(x: 12 / scale, y: y + 8 / scale)
+            label.draw(at: origin, withAttributes: [
                 .font:NSFont.systemFont(ofSize:11/scale,weight:.medium),
                 .foregroundColor:NSColor(srgbRed:0.29,green:0.36,blue:0.47,alpha:1)])
         }
